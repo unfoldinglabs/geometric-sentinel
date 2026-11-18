@@ -1,0 +1,10 @@
+{
+    "tau_scalar": 0.0158,
+    "vel_scalar": 0.012,
+    "tau_subspace": 0.07,
+    "vel_subspace": 0.0161,
+    "tau_mei": 1.521,
+    "mei_hysteresis": 0.16,
+    "calibrated_on_seed": 1042,
+    "calib_early_step": 20
+}

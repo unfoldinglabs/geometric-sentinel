@@ -1,0 +1,26 @@
+{
+    "exp": "calibrate",
+    "run_dir": "final",
+    "thresholds_file": null,
+    "plot_only": false,
+    "force_retrain_a": false,
+    "model_id": "Qwen/Qwen2.5-0.5B",
+    "device": "cuda",
+    "batch_size": 4,
+    "lr_skill_a": 0.0003,
+    "lr_skill_b": 0.00012,
+    "steps_skill_a": 500,
+    "chunk_size": 20,
+    "num_chunks": 30,
+    "train_samples": 3000,
+    "eval_samples": 500,
+    "samples_per_class": 4,
+    "manifold_classes": 8,
+    "replay_weight": 0.5,
+    "seed": 42,
+    "policy": "all",
+    "regime": "all",
+    "sweep": [
+        "all"
+    ]
+}

@@ -1,0 +1,753 @@
+
+% =============================================================================
+% COHESIVE ACADEMIC COLOR PALETTE
+% =============================================================================
+\definecolor{loracolor}{HTML}{3182BD}
+\definecolor{streamcolor}{HTML}{756BB1}
+\definecolor{sentinelcolor}{HTML}{31A354}
+\definecolor{alertcolor}{HTML}{DE2D26}
+\definecolor{warncolor}{HTML}{E6550D}
+\definecolor{cardbg}{HTML}{F7F7F9}
+\definecolor{bordercolor}{HTML}{C8C8D0}
+
+\begin{tikzpicture}[
+    >=Stealth,
+    font=\sffamily,
+    panel/.style={
+        draw=bordercolor,
+        fill=cardbg,
+        rounded corners=6pt,
+        line width=0.9pt
+    },
+    subbox/.style={
+        draw=bordercolor,
+        fill=white,
+        rounded corners=4pt,
+        line width=0.6pt
+    },
+    block/.style={
+        draw=black!65,
+        fill=white,
+        rounded corners=3pt,
+        align=center,
+        font=\footnotesize,
+        line width=0.6pt
+    },
+    slotB/.style={
+        draw=streamcolor!90,
+        fill=streamcolor!30,
+        minimum width=0.68cm,
+        minimum height=0.52cm,
+        rounded corners=1.5pt,
+        font=\scriptsize\bfseries,
+        text=black!85
+    },
+    slotA/.style={
+        draw=sentinelcolor!90,
+        fill=sentinelcolor!35,
+        minimum width=0.68cm,
+        minimum height=0.52cm,
+        rounded corners=1.5pt,
+        font=\scriptsize\bfseries,
+        text=black!85
+    },
+    fsmnode/.style={
+        circle,
+        draw=#1,
+        fill=#1!14,
+        line width=0.9pt,
+        minimum size=1.55cm,
+        align=center,
+        font=\scriptsize\bfseries,
+        inner sep=1pt
+    }
+]
+
+% =============================================================================
+% OUTER PANELS
+% =============================================================================
+
+% Panel A
+\draw[panel] (-3.2,-5.1) rectangle (3.2,5.1);
+
+\node[font=\scriptsize\bfseries,text=black!90]
+    at (0,4.78)
+    {(a) Forward-Only Sentinel Auditing};
+
+\node[font=\tiny,text=black!65]
+    at (0,4.48)
+    {Gradient-free monitoring of task representations};
+
+
+% Panel B
+\draw[panel] (4.3,-5.1) rectangle (11.7,5.1);
+
+\node[font=\scriptsize\bfseries,text=black!90]
+    at (8.0,4.78)
+    {(b) Neural Manifold Diagnostics};
+
+\node[font=\tiny,text=black!65]
+    at (8.0,4.48)
+    {Geometric signals reveal representation drift and entanglement};
+
+
+% Panel C: White background
+\draw[
+    draw=bordercolor,
+    fill=white,
+    rounded corners=6pt,
+    line width=0.9pt
+] (12.8,-5.1) rectangle (19.8,5.1);
+
+\node[font=\scriptsize\bfseries,text=black!90]
+    at (16.3,4.78)
+    {(c) Closed-Loop Event-Driven Actuation};
+
+\node[font=\tiny,text=black!65]
+    at (16.3,4.48)
+    {State-triggered rehearsal ensures prompt-budget invariance};
+
+
+% =============================================================================
+% PANEL A: FORWARD-ONLY SENTINEL AUDITING
+% =============================================================================
+
+% Sequential stream
+\node[
+    block,
+    fill=streamcolor!14,
+    draw=streamcolor,
+    minimum width=4.6cm,
+    minimum height=1.0cm
+] (streambatch) at (-0.25,3.45) {
+    \textbf{Sequential Stream: Skill B ($\mathcal{T}_B$)}\\[1pt]
+    \scriptsize 600 steps, $B_{\text{total}}=4$ prompts/step
+};
+
+
+% Transformer model
+\draw[block,fill=black!4,draw=black!65]
+    (-2.55,0.30) rectangle (2.05,2.15);
+
+\node[font=\footnotesize\bfseries,text=black!80]
+    at (-0.25,1.92)
+    {Transformer Layer $l=18$};
+
+
+% LoRA adapter
+\node[
+    block,
+    fill=loracolor!18,
+    draw=loracolor,
+    minimum width=1.9cm,
+    minimum height=0.95cm
+] (lora) at (-1.35,1.05) {
+    \scriptsize\textbf{Trainable}\\[1pt]
+    \scriptsize$\Delta\Theta=BA$
+};
+
+
+% Frozen base
+\node[
+    block,
+    fill=black!10,
+    draw=black!50,
+    minimum width=1.9cm,
+    minimum height=0.95cm
+] (frozen) at (0.85,1.05) {
+    \scriptsize\textbf{Frozen Base}\\[1pt]
+    \scriptsize$\Theta_0$ (FP16)
+};
+
+
+% Sentinel prompts
+\node[
+    block,
+    fill=sentinelcolor!14,
+    draw=sentinelcolor,
+    minimum width=4.6cm,
+    minimum height=1.05cm
+] (sentinels) at (-0.25,-1.05) {
+    \textbf{Sentinel Prompts $\mathcal{X}_{\text{sent}}$ ($K=32$)}\\[1pt]
+    \scriptsize Quarantined held-out Skill A anchors
+};
+
+
+% Extracted hidden states
+\node[
+    block,
+    fill=sentinelcolor!22,
+    draw=sentinelcolor!85,
+    minimum width=4.6cm,
+    minimum height=1.55cm
+] (probe) at (-0.25,-3.55) {
+    \textbf{Last-Token Hidden States $H_t$}\\[2pt]
+    \scriptsize Non-autoregressive pass\\[1pt]
+    \scriptsize Zero backward pass and gradient cost
+};
+
+
+% Panel A arrows
+\draw[
+    ->,
+    line width=1.2pt,
+    color=streamcolor
+]
+(streambatch.south)
+--
+node[right=2pt,font=\scriptsize,text=black!80]
+{Gradient update}
+(-0.25,2.15);
+
+
+\draw[
+    ->,
+    line width=1.2pt,
+    color=sentinelcolor,
+    dashed
+]
+(sentinels.north)
+--
+node[right=2pt,font=\scriptsize,text=sentinelcolor!85!black]
+{Forward pass only}
+(-0.25,0.55);
+
+
+% Extraction routing lane
+\draw[
+    <-,
+    line width=1.2pt,
+    color=sentinelcolor!85!black,
+    rounded corners=4pt
+]
+(2.05,1.35)
+-- (2.65,1.35)
+-- (2.65,-3.55)
+-- (probe.east);
+
+\node[
+    rotate=-90,
+    font=\scriptsize\bfseries,
+    text=sentinelcolor!85!black
+]
+at (2.88,-1.05)
+{Extract $H_t$ at $l=18$};
+
+
+% =============================================================================
+% PANEL B: NEURAL MANIFOLD DIAGNOSTICS
+% =============================================================================
+
+% -----------------------------------------------------------------------------
+% BLOCK 1: SVD COORDINATE DECOMPOSITION
+% -----------------------------------------------------------------------------
+
+\draw[subbox]
+    (4.6,1.45) rectangle (11.4,4.15);
+
+\node[
+    anchor=north west,
+    font=\scriptsize\bfseries,
+    text=black!80
+]
+at (4.78,3.98)
+{1. Subspace Decomposition};
+
+\node[
+    anchor=north west,
+    font=\tiny,
+    text=black!65
+]
+at (4.78,3.70)
+{Projection separates task-aligned and orthogonal drift};
+
+
+% Coordinate axes
+\draw[
+    ->,
+    line width=0.9pt,
+    draw=black!65
+]
+(5.45,1.95) -- (7.65,1.95);
+
+\draw[
+    ->,
+    line width=0.9pt,
+    draw=black!65
+]
+(5.45,1.95) -- (5.45,3.30);
+
+
+% Rotated null-space label
+\node[
+    rotate=90,
+    font=\tiny,
+    text=black!80
+]
+at (5.02,2.62)
+{Null Space};
+
+
+% Task subspace label
+\node[
+    font=\tiny,
+    text=black!80
+]
+at (6.45,1.72)
+{Task Subspace};
+
+
+% Drift vectors
+\draw[
+    ->,
+    line width=1.5pt,
+    draw=loracolor
+]
+(5.45,1.95) -- (7.25,3.10);
+
+\draw[
+    ->,
+    line width=1.3pt,
+    draw=warncolor
+]
+(5.45,1.95) -- (7.25,1.95);
+
+\draw[
+    ->,
+    line width=1.1pt,
+    draw=black!50,
+    dashed
+]
+(7.25,1.95) -- (7.25,3.10);
+
+
+% D_subspace
+\draw[
+    -,
+    line width=1.5pt,
+    draw=warncolor
+]
+(8.25,2.95) -- (8.75,2.95);
+
+\node[
+    anchor=west,
+    font=\scriptsize,
+    text=black!80,
+    color=warncolor
+]
+at (8.90,2.95)
+{$D_{\text{subspace}}$};
+
+
+% D_null
+\draw[
+    -,
+    line width=1.1pt,
+    draw=black!50,
+    dashed
+]
+(8.25,2.55) -- (8.75,2.55);
+
+\node[
+    anchor=west,
+    font=\scriptsize,
+    text=black!80
+]
+at (8.90,2.55)
+{$D_{\text{null}}$};
+
+
+% Delta H_t
+\draw[
+    -,
+    line width=1.5pt,
+    draw=loracolor
+]
+(8.25,2.15) -- (8.75,2.15);
+
+\node[
+    anchor=west,
+    font=\scriptsize,
+    text=black!80,
+    color=loracolor
+]
+at (8.90,2.15)
+{$\Delta H_t$};
+
+
+% -----------------------------------------------------------------------------
+% BLOCK 2: MANIFOLD GEOMETRY AND CLUSTER SEPARATION
+% -----------------------------------------------------------------------------
+
+\draw[subbox]
+    (4.6,-2.00) rectangle (11.4,1.25);
+
+\node[
+    anchor=north west,
+    font=\scriptsize\bfseries,
+    text=black!80
+]
+at (4.78,1.08)
+{2. Cluster Separation};
+
+\node[
+    anchor=north west,
+    font=\tiny,
+    text=black!65
+]
+at (4.78,0.75)
+{Compact clusters have wider margins across task modes};
+
+
+% Vertical separator
+\draw[
+    draw=bordercolor,
+    line width=0.5pt
+]
+(8.0,-1.85) -- (8.0,0.40);
+
+
+% Pristine manifold
+\fill[sentinelcolor!35]
+    (5.6,-0.60) circle (0.35cm);
+
+\fill[sentinelcolor!35]
+    (7.0,-0.60) circle (0.35cm);
+
+\fill[sentinelcolor!90!black]
+    (5.6,-0.60) circle (1.3pt);
+
+\fill[sentinelcolor!90!black]
+    (7.0,-0.60) circle (1.3pt);
+
+
+% Cluster centers
+\node[font=\tiny,text=sentinelcolor!80!black]
+    at (5.6,-0.82) {$\mu_1$};
+
+\node[font=\tiny,text=sentinelcolor!80!black]
+    at (7.0,-0.82) {$\mu_2$};
+
+
+% Margin measurement
+\draw[
+    draw=black!50,
+    densely dotted
+]
+(5.6,-0.55) -- (5.6,-0.10);
+
+\draw[
+    draw=black!50,
+    densely dotted
+]
+(7.0,-0.55) -- (7.0,-0.10);
+
+\draw[
+    <->,
+    draw=black!75,
+    line width=0.7pt
+]
+(5.6,-0.15) -- (7.0,-0.15)
+node[midway,above=1pt,font=\scriptsize]
+{$\Delta_{\text{margin}}$};
+
+
+% Radius measurement
+\draw[
+    <->,
+    draw=black!75,
+    line width=0.7pt
+]
+(5.18,-0.60) -- (5.6,-0.60);
+
+\node[font=\tiny,text=black!80]
+    at (5.00,-0.60)
+    {$R_M$};
+
+
+% Pristine manifold labels
+\node[
+    font=\scriptsize\bfseries,
+    text=sentinelcolor!80!black
+]
+at (6.3,-1.28)
+{Pristine Manifold};
+
+\node[
+    font=\tiny,
+    text=black!70
+]
+at (6.3,-1.63)
+{Radius $R_M\downarrow$, Margin $\Delta\uparrow$};
+
+
+% Entangled manifold
+\fill[alertcolor!28]
+    (9.38,-0.60) circle (0.40cm);
+
+\fill[alertcolor!28]
+    (10.02,-0.60) circle (0.40cm);
+
+\fill[alertcolor!90!black]
+    (9.38,-0.60) circle (1.3pt);
+
+\fill[alertcolor!90!black]
+    (10.02,-0.60) circle (1.3pt);
+
+
+% Collapsed margin
+\draw[
+    <->,
+    draw=alertcolor,
+    line width=0.9pt
+]
+(9.38,-0.60) -- (10.02,-0.60);
+
+
+\node[
+    font=\scriptsize\bfseries,
+    text=alertcolor
+]
+at (9.7,0.05)
+{Margin Collapse};
+
+\draw[
+    ->,
+    draw=alertcolor,
+    line width=0.7pt
+]
+(9.7,-0.15) -- (9.7,-0.40);
+
+
+% Entangled manifold labels
+\node[
+    font=\scriptsize\bfseries,
+    text=alertcolor
+]
+at (9.7,-1.28)
+{Entangled Manifold};
+
+\node[
+    font=\tiny,
+    text=black!70
+]
+at (9.7,-1.63)
+{Radius $R_M\uparrow$, Margin $\Delta\downarrow$};
+
+
+% -----------------------------------------------------------------------------
+% BLOCK 3: MANIFOLD ENTANGLEMENT INDEX
+% -----------------------------------------------------------------------------
+
+\node[
+    block,
+    fill=warncolor!10,
+    draw=warncolor,
+    minimum width=6.8cm,
+    minimum height=2.4cm
+] (mei_box) at (8.0,-3.52) {
+
+    \textbf{3. Manifold Entanglement Index (MEI)}\\[2pt]
+
+    \scriptsize Scalar score for detecting geometric degradation\\[5pt]
+
+    $\mathrm{MEI}(t)=
+    \dfrac{R_M(t)}
+    {\Delta_{\text{margin}}(t)\cdot
+    \mathcal{S}_{\text{subspace}}(t)}$\\[6pt]
+    
+};
+
+
+% =============================================================================
+% PANEL C: CLOSED-LOOP EVENT-DRIVEN ACTUATION
+% =============================================================================
+
+% -----------------------------------------------------------------------------
+% BLOCK 1: HYSTERESIS-BASED EVENT CONTROLLER
+% -----------------------------------------------------------------------------
+
+\draw[subbox]
+    (13.1,-0.95) rectangle (19.5,4.15);
+
+\node[
+    font=\scriptsize\bfseries,
+    text=black!85
+]
+at (16.3,3.90)
+{1. Hysteresis-Based Event Controller};
+
+\node[
+    font=\tiny,
+    text=black!65
+]
+at (16.3,3.62)
+{Four states govern monitoring, rehearsal, recovery};
+
+
+% Four controller states
+\node[fsmnode=streamcolor]
+    (s_idle) at (14.6,2.45)
+    {Idle\\Monitoring};
+
+\node[fsmnode=warncolor]
+    (s_trig) at (18.0,2.45)
+    {Tripwire\\Fired};
+
+\node[fsmnode=sentinelcolor]
+    (s_reh) at (18.0,0.15)
+    {Rehearsal\\$W_{\text{replay}}=2$};
+
+\node[fsmnode=alertcolor]
+    (s_cool) at (14.6,0.15)
+    {Cooldown\\$C_{\text{cool}}=2$};
+
+
+% Controller transitions
+\draw[
+    ->,
+    line width=1.0pt,
+    draw=black!80
+]
+(s_idle)
+--
+node[
+    above=2pt,
+    font=\scriptsize\bfseries,
+    text=warncolor
+]
+{$\tau_{\text{sub}}\lor\tau_{\text{MEI}}$}
+(s_trig);
+
+
+\draw[
+    ->,
+    line width=1.0pt,
+    draw=black!80
+]
+(s_trig)
+--
+node[right=2pt,font=\scriptsize]
+{Fire}
+(s_reh);
+
+
+\draw[
+    ->,
+    line width=1.0pt,
+    draw=black!80
+]
+(s_reh)
+--
+node[below=2pt,font=\scriptsize]
+{Reset $H_{\text{loc}}$}
+(s_cool);
+
+
+\draw[
+    ->,
+    line width=1.0pt,
+    draw=black!80
+]
+(s_cool)
+--
+node[left=2pt,font=\scriptsize]
+{Elapsed}
+(s_idle);
+
+
+% -----------------------------------------------------------------------------
+% BLOCK 2: STRICT PROMPT-SLOT INVARIANT
+% -----------------------------------------------------------------------------
+
+\draw[subbox]
+    (13.1,-4.75) rectangle (19.5,-1.15);
+
+
+% Header
+\node[
+    font=\footnotesize\bfseries,
+    text=black!85
+]
+at (15.6,-1.48)
+{2. Prompt-Slot Invariant};
+
+
+% One-line explanation
+\node[
+    font=\tiny,
+    text=black!65
+]
+at (16.3,-1.80)
+{Fixed batch composition preserves step budgets};
+
+
+% Idle row
+\node[
+    anchor=west,
+    font=\scriptsize\bfseries,
+    text=black!80
+]
+at (13.3,-2.45)
+{Idle (100\% B):};
+
+\node[slotB] at (16.35,-2.45) {B};
+\node[slotB] at (17.15,-2.45) {B};
+\node[slotB] at (17.95,-2.45) {B};
+\node[slotB] at (18.75,-2.45) {B};
+
+
+% Active replay row
+\node[
+    anchor=west,
+    font=\scriptsize\bfseries,
+    text=black!80
+]
+at (13.3,-3.35)
+{Replay ($\alpha=0.5$):};
+
+\node[slotB] at (16.35,-3.35) {B};
+\node[slotB] at (17.15,-3.35) {B};
+\node[slotA] at (17.95,-3.35) {A};
+\node[slotA] at (18.75,-3.35) {A};
+
+
+% =============================================================================
+% INTER-PANEL CONNECTORS
+% =============================================================================
+
+% Audit connection: A -> B
+\draw[
+    ->,
+    line width=1.8pt,
+    draw=warncolor
+]
+(3.2,-3.55)
+--
+node[
+    above=2pt,
+    font=\scriptsize\bfseries,
+    text=warncolor
+]
+{Audit}
+(4.3,-3.55);
+
+
+% Trigger connection: B -> C
+\draw[
+    ->,
+    line width=1.8pt,
+    draw=warncolor
+]
+(11.7,2.90)
+--
+node[
+    above=2pt,
+    font=\scriptsize\bfseries,
+    text=warncolor
+]
+{Trigger}
+(12.8,2.90);
+
+
+\end{tikzpicture}

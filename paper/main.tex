@@ -1,0 +1,973 @@
+\documentclass[11pt]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage[utf8]{inputenc}
+\usepackage{amsmath, amssymb, amsfonts}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{enumitem}
+\usepackage{microtype}
+\usepackage{multirow} 
+\usepackage{booktabs} 
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usepackage{amsthm}
+\newtheorem{proposition}{Proposition}
+\usepackage{float}
+\usepackage{tikz}
+\usepackage{natbib}
+\usepackage[colorlinks=true,linkcolor=blue,citecolor=blue,urlcolor=blue]{hyperref}
+\usepackage[dvipsnames,svgnames,x11names]{xcolor}
+\usetikzlibrary{arrows.meta, positioning, calc, shapes.geometric, backgrounds, fit, patterns}
+\definecolor{slate}{RGB}{100,116,139}
+\definecolor{amber}{RGB}{245,158,11}
+
+\title{\textbf{Geometric Sentinel Auditing: Timely Rehearsal in Adapter-Based Continual Learning}}
+\author{
+    \textbf{Nassim Berrada} \\
+    Unfolding Labs \\
+    \texttt{nassim@unfoldinglabs.ai}
+}
+\date{}
+
+\begin{document}
+
+\maketitle
+
+% =============================================================================
+% ABSTRACT
+% =============================================================================
+\begin{abstract}
+Continual adaptation of large language models using parameter-efficient fine-tuning (LoRA) is constrained by an operational dilemma: updating an adapter on a continuous data stream induces catastrophic forgetting of preceding skills, yet conventional experience replay relies on static data mixing or blind periodic schedules that squander compute and depress incoming task plasticity. In this paper, we introduce \emph{geometric sentinel auditing}, a framework that transforms timely rehearsal into an event-driven detection problem using lightweight, forward-only activation telemetry. By monitoring the last-token representations of a small, frozen pool of anchor prompts (\emph{sentinels}), we demonstrate that representational displacement precedes functional forgetting, providing an operational advance warning window before held-out accuracy collapses.  Further, we demonstrate that decomposing representations into low-rank task subspaces, Grassmannian canonical angles, and a scale-invariant \emph{Manifold Entanglement Index} ($\mathrm{MEI}_{\mathrm{rel}}$) measuring intra-class dispersion relative to inter-class nearest-neighbor margins, enables reliably separating destructive margin collapse from benign null-space movements. Closed-loop evaluation on $\mathtt{Qwen2.5\text{-}0.5B}$ shows that a manifold-calibrated hysteresis controller yields a $\mathbf{+2.8\,\mathrm{pp}}$ gain in retention over scalar tracking ($74.8\%$ vs.\ $72.0\%$) with negligible plasticity cost ($79.6\%$ vs.\ $80.2\%$), strictly dominating periodic replay and predictive candidate-loss forecasting on the compute--retention Pareto frontier.
+\end{abstract}
+
+% =============================================================================
+% 1. INTRODUCTION
+% =============================================================================
+\section{Introduction}
+\label{sec:introduction}
+
+Deploying language models in changing environments requires continual adaptation to dynamic data streams. While parameter-efficient fine-tuning (PEFT) methods such as Low-Rank Adaptation (LoRA)~\citep{hu2021lora} substantially reduce trainable parameter footprints, they do not resolve catastrophic forgetting~\citep{robins1995catastrophic}: optimizing an adapter on an incoming task distribution inevitably overwrites low-rank directions essential to prior capabilities~\citep{wang2024continual_survey,ke2023continual}. 
+
+Experience replay (ER) remains the most robust countermeasure to memory loss~\citep{rebuffi2017icarl,rolnick2019experience}. However, standard replay strategies are computationally blind. Practitioners typically interleave historical data according to fixed ratios (e.g., $20\%$ replay throughout training) or activate rehearsal along heuristic periodic schedules~\citep{scialom2022fine,smith2023closer}. This static paradigm is fundamentally inefficient: it expends gradient updates rehearsing past tasks even when internal representations remain stable, and persistently dilute incoming task gradients, depressing plasticity as a result~\citep{caccia2020online}. This calls for event-driven mechanisms that initiate rehearsal \emph{only when memory degradation is imminent}.
+
+However, detecting impending forgetting under strict compute budgets presents severe challenges. Parameter-regularization methods such as Elastic Weight Consolidation (EWC)~\citep{kirkpatrick2017overcoming} and gradient-projection techniques such as A-GEM~\citep{chaudhry2018agem} require auxiliary backward passes over past data at every step, inflating training memory and roughly doubling wall-clock latency. Alternatively, predictive forecasting evaluates cross-entropy loss over a held-out candidate sample pool~\citep{aljundi2019gradient,mirzadeh2020understanding}, but autoregressive candidate scoring scales linearly with completion token length and introduces substantial sample-level variance, flagging forgetting only after loss surfaces have already destabilized.
+
+\begin{figure*}[t]
+\centering
+\resizebox{\linewidth}{!}{
+    \input{figures/overview.tex}
+}
+\caption{\textbf{Overview of Geometric Sentinel Auditing for Continual LoRA Adaptation.} 
+\textbf{(a) Forward-Only Sentinel Auditing:} During continual training on Skill~B, frozen anchor prompts ($K=32$) are periodically audited in a single forward pass ($2P$ FLOPs/tok) at intermediate layer $l=18$, completely avoiding backward-pass overhead.
+\textbf{(b) Manifold Diagnostics:} Representations are decomposed via SVD into an in-subspace component ($D_{\mathrm{subspace}}$) and an orthogonal null space. While scalar cosine drift cannot separate rigid rotations from boundary corruption, the Relative Manifold Entanglement Index ($\mathrm{MEI}_{\mathrm{rel}}$) tracks intra-class cluster expansion ($R_M$) against inter-class nearest-neighbor margin collapse ($\Delta_{\mathrm{margin}}$), firing reliably when linear separability is threatened.
+\textbf{(c) Closed-Loop Actuation:} A four-state hysteresis controller governs rehearsal windows ($W_{\mathrm{replay}}=2$) and refractory cooldowns ($C_{\mathrm{cool}}=2$), executing balanced rehearsal ($\alpha=0.5$) under a strict prompt-slot budget without expanding the total optimizer step count.}
+\label{fig:overview}
+\end{figure*}
+
+In this work, we propose \emph{geometric sentinel auditing}. We hypothesize that functional degradation is preceded by continuous representational drift: before the final classification head mispredicts a discrete token, internal contextual activations begin shearing away from their task-optimal manifolds. To capture this signal without backward-pass or decoding overhead, we audit a small, frozen pool of anchor inputs---termed \emph{sentinel prompts}---in a single forward pass, extracting last-token activations at intermediate transformer layers.
+
+Through systematic empirical profiling on $\mathtt{Qwen2.5\text{-}0.5B}$ sequentially adapted from intent classification to out-of-scope detection ($\mathtt{Banking77} \rightarrow \mathtt{CLINC150}$), we demonstrate that sentinel representation drift serves as an anticipatory prospective signal to skill degradation, and that manifold-calibrated sensors provide robust triggers that account for class dispersion across task combinations. Through interventional delay sweeps (\ref{sec:abl_causality}) and fixed replay data volume, order, and compute, we further observe monotonic decay in post-replay recovery, proving that \emph{timely} intervention is causally essential to prevent irreversible loss-basin divergence.
+
+\paragraph{Contributions.}
+\begin{itemize}
+    \item We demonstrate that non-autoregressive, forward-only sentinel representation drift anticipates functional forgetting in parameter-efficient adapters, establishing an operational advance lead.
+    \item We uncover the \emph{scalar drift paradox} and its false-alarm vulnerability, proving that scalar distance metrics cannot separate harmless null-space rotations from destructive margin collapse.
+    \item We introduce the Relative Manifold Entanglement Index ($\mathrm{MEI}_{\mathrm{rel}}$), providing a scale-free geometric diagnostic that synthesizes Grassmannian subspace preservation, intra-class cluster expansion, and inter-class margin contraction.
+    \item We engineer a closed-loop, four-state hysteresis controller that achieves Pareto advantage over static, periodic, and loss-forecasting replay baselines under strict prompt-slot and compute accounting.
+\end{itemize}
+
+
+\section{Related Work}
+\label{sec:related_work}
+
+Our work interfaces five distinct lines of inquiry: continual parameter-efficient fine-tuning, sample-level forgetting prediction, gradient-based parameter constraints, representation drift across task-invariant null spaces, and neural manifold geometry.
+
+% =============================================================================
+% 2.1 EXPERIENCE REPLAY AND COMPUTE TRADE-OFFS IN CONTINUAL LORA ADAPTATION
+% =============================================================================
+\subsection{Experience Replay and Compute Trade-offs in Continual LoRA Adaptation}
+\label{sec:rel_replay}
+
+Experience replay (ER) remains the most reliable defense against catastrophic forgetting in neural networks~\citep{robins1995catastrophic,rebuffi2017icarl,rolnick2019experience}. In continual instruction tuning and parameter-efficient fine-tuning (PEFT), practitioners typically interleave a static fraction of historical data throughout subsequent training~\citep{hu2021lora,ke2023continual,wang2024continual_survey}. However, static replay allocations baseline evaluated in \ref{sec:exp_scalar_paradox}) waste substantial compute by rehearsing during phases when previously acquired representations are stable. Furthermore, continuous data mixing dilutes gradient descent on the incoming stream, depressing new task acquisition plasticity~\citep{scialom2022fine,caccia2020online}. 
+
+Heuristic periodic replay schedules~\citep{smith2023closer} alleviate this dilution by confining rehearsal to recurring intervals. Yet, periodic schedules operate blindly: they risk rehearsing redundantly when no forgetting has occurred, while failing to intervene when aggressive domain shifts induce abrupt representation shocks. Our approach replaces static or periodic heuristics with an event-driven closed-loop controller that actuates rehearsal only upon empirical detection of manifold degradation.
+
+% =============================================================================
+% 2.2 FORECASTING FUNCTIONAL FORGETTING
+% =============================================================================
+\subsection{Forecasting Functional Forgetting: What to Replay vs.\ When to Rehearse}
+\label{sec:rel_forecasting}
+
+Prior work on selective rehearsal focuses primarily on \emph{what} to replay---selecting informative samples based on loss trajectories, gradient diversity, or margin uncertainty~\citep{aljundi2019gradient,toneva2018forgetting,yoon2021online}. A smaller body of work investigates predictive continual learning, attempting to forecast catastrophic forgetting before it manifests behaviorally~\citep{mirzadeh2020understanding,evron2022catastrophic}. 
+
+Existing forecasting approaches evaluate task degradation by periodically measuring cross-entropy loss over a held-out candidate evaluation pool~\citep{vitter1985random,aljundi2019gradient}. As demonstrated by our benchmarking of sample forecasting (\ref{sec:exp_scalar_paradox}), this strategy exhibits two severe practical drawbacks. First, autoregressive candidate scoring imposes substantial compute overhead ($38\text{k}$ monitoring GFLOPs), scaling linearly with generation length. Second, validation cross-entropy exhibits high batch-to-batch variance, lagging behind latent representation damage. Our work shifts the focus from \emph{what} to replay to \emph{when} to rehearse, demonstrating that non-autoregressive forward-only sentinel activations anticipate behavioral failure at a fraction of the compute cost.
+
+% =============================================================================
+% 2.3 GRADIENT-BASED PARAMETER SAFEGUARDS AND THEIR COMPUTE BOTTLENECKS
+% =============================================================================
+\subsection{Gradient-Based Parameter Safeguards and Their Compute Bottlenecks}
+\label{sec:rel_gradients}
+
+Classic parameter regularization methods penalize updates along directions deemed critical to past tasks. Elastic Weight Consolidation (EWC)~\citep{kirkpatrick2017overcoming} and Memory Aware Synapses (MAS)~\citep{aljundi2018memory} estimate parameter importance via the diagonal of the Fisher Information Matrix (FIM) or gradient norms. Similarly, constrained-optimization methods such as Gradient Episodic Memory (GEM)~\citep{lopezpaz2017gem} and Averaged GEM (A-GEM)~\citep{chaudhry2018agem} project incoming gradients to satisfy non-negative inner products with historical task gradients.
+
+While mathematically principled, gradient-based safeguards do not scale efficiently to large language models. Computing FIM diagonals or historical gradient projections requires backward passes over past task data at every iteration, roughly doubling GPU memory allocation and gradient computation time~\citep{wang2024continual_survey}. In contrast, our sentinel auditing framework operates entirely in the forward pass ($2P$ FLOPs per token), completely bypassing backward-pass latency and quadratic memory spikes during continuous monitoring.
+
+% =============================================================================
+% 2.4 REPRESENTATION DRIFT, TASK NULL SPACES, AND BENIGN MOVEMENT
+% =============================================================================
+\subsection{Representation Drift, Task Null Spaces, and Benign Movement}
+\label{sec:rel_drift}
+
+The relationship between internal representation drift and external functional retention is non-linear~\citep{neyshabur2020being,kornblith2019similarity}. Deep neural networks exhibit high representational plasticity, frequently rotating internal activations without altering downstream classification behavior~\citep{raghu2021vision,morcos2018insights}. In low-rank adaptation, parameter updates occupy an intrinsic low-dimensional subspace, leaving a large orthogonal complement: the \emph{task-invariant null space}~\citep{wu2022learning_nullspace,tang2024parameter}. 
+
+Prior literature in representation learning has observed that models can experience substantial metric displacement without behavioral degradation~\citep{bansal2021revisiting,tucker2020understanding}. We formalize this phenomenon within continual learning through our cross-regime diagnostic (\ref{sec:exp_cross_regime}). We show that naive scalar cosine drift fails precisely because it cannot separate harmless null-space movement from within-subspace distortion, explaining why previous attempts to use simple activation thresholds for continual learning triggered widespread false alarms.
+
+% =============================================================================
+% 2.5 NEURAL MANIFOLD GEOMETRY AND MARGIN COLLAPSE
+% =============================================================================
+\subsection{Neural Manifold Geometry and Margin Collapse}
+\label{sec:rel_manifolds}
+
+Our diagnostic framework builds on the geometry of neural population manifolds~\citep{chung2018classification,edelman1998geometry}. Recent work on \emph{neural collapse} demonstrates that as classification networks converge, terminal representations collapse to an Equiangular Tight Frame (ETF): intra-class variability contracts to zero while inter-class centroids maximize pairwise angular separation~\citep{papyan2020prevalence,kothapalli2023neural_collapse_survey}.
+
+In continual learning, destructive interference is fundamentally an un-collapsing process: gradient updates on new objectives increase intra-class dispersion ($R_M$) and compress inter-class margins ($\Delta_{\mathrm{margin}}$), degrading linear separability~\citep{davari2022probing,ramasesh2021anatomy}. Concurrently, tracking subspace orientation via canonical angles on the Grassmannian manifold $\mathbf{Gr}(r, d)$ provides a scale-free measure of coordinate frame preservation~\citep{edelman1998geometry,hamm2008grassmannian}. 
+
+We unify these geometric principles into the Relative Manifold Entanglement Index ($\mathrm{MEI}_{\mathrm{rel}}$). By integrating Grassmannian subspace alignment with the ratio of cluster radius to nearest-neighbor margin, $\mathrm{MEI}_{\mathrm{rel}}$ directly captures the geometric preconditions of Bayes classification failure under linear readout heads, resolving the late-stage saturation that blinds naive scalar drift sensors.
+
+
+\section{Methodology}
+\label{sec:methodology}
+
+In this section, we present our framework for sentinel probing. We begin by formalizing sequential low-rank adaptation under fixed compute constraints (\ref{sec:task_formulation}). We then derive non-autoregressive sentinel probing and motivate its scalar metric formulation (\ref{sec:sentinel_probing}), detail our four-state hysteresis actuation controller (\ref{sec:rehearsal_controller}), establish the geometric and manifold diagnostic framework that overcomes the blind spots of scalar metrics (\ref{sec:manifold_geometry}), and define our compute accounting methodology (\ref{sec:compute_accounting}).
+
+% =============================================================================
+% 3.1 TASK FORMULATION AND CONTINUAL ADAPTATION PROTOCOL
+% =============================================================================
+\subsection{Task Formulation and Continual Adaptation Protocol}
+\label{sec:task_formulation}
+
+We consider an autoregressive language model $f_\Theta$, parameterized by frozen pre-trained base weights $\Theta_0$ and trainable low-rank adaptation (LoRA) matrices $\Delta\Theta = BA$, sequentially adapted across an ordered task sequence $\mathcal{T} = \{\mathcal{T}_A, \mathcal{T}_B\}$. Base weights remain immutable throughout training, while rank-$r_{\mathrm{lora}}$ adapter parameters $\Delta\Theta$ are optimized via gradient descent.
+
+\paragraph{Sequential Stream Execution.} The adapter is first trained to convergence on Skill~A ($\mathcal{T}_A$), establishing a baseline parameter state $\Delta\Theta_A$ that achieves pristine held-out retention $\mathrm{Acc}_A(0)$. The model is subsequently exposed to a continuous training stream of Skill~B ($\mathcal{T}_B$), structured chronologically into $M$ discrete chunks $t \in \{1, \dots, M\}$, each comprising $S$ gradient steps. At each chunk boundary $t$, system performance is characterized along two competing axes:
+\begin{enumerate}
+    \item \textbf{Retention ($\mathrm{Acc}_A(t)$):} Classification accuracy on a held-out test split $\mathcal{D}_A^{\mathrm{test}}$ of Skill~A, assessing stability against catastrophic forgetting.
+    \item \textbf{Acquisition ($\mathrm{Acc}_B(t)$):} Classification accuracy on a held-out test split $\mathcal{D}_B^{\mathrm{test}}$ of Skill~B, measuring plasticity on the incoming task.
+\end{enumerate}
+
+\paragraph{Prompt-Slot Invariant Budgeting.} In standard replay literature, actuating rehearsal often inserts auxiliary batches into the training stream. This expands the total number of gradient updates, conflating data interleaving with raw optimization compute. To isolate the algorithmic efficiency of our triggers, we enforce a strict prompt-slot invariant. Across all evaluated policies, every training step draws a fixed batch size of $B_{\mathrm{total}} = 4$ prompts. During unmitigated training ($100\%$ Skill~B), the batch consists entirely of $B_{\mathrm{total}}$ Skill~B instances. When rehearsal is actuated, the mini-batch is partitioned into $B_{\mathrm{total}}/2$ Skill~B prompts and $B_{\mathrm{total}}/2$ Skill~A rehearsal prompts, processed within a single forward-backward pass. Across a complete adaptation horizon of $M$ chunks, the total optimizer steps ($M \times S = 600$) and total prompt exposures ($600 \times 4 = 2{,}400$) remain strictly identical across all methods.
+
+% =============================================================================
+% 3.2 NON-AUTOREGRESSIVE SENTINEL PROBING
+% =============================================================================
+\subsection{Non-Autoregressive Sentinel Probing}
+\label{sec:sentinel_probing}
+
+Monitoring forgetting in deep networks traditionally relies on gradient-based metrics (such as the Fisher Information Matrix or gradient inner products) or on evaluating cross-entropy loss over a candidate validation pool. Both paradigms impose severe compute penalties: gradient methods require backward passes that roughly double execution latency and expand GPU memory allocation, while autoregressive loss evaluation scales linearly with target completion length.
+
+We instead hypothesize that representational displacement precedes behavioral degradation: before the network's final projection head flips a discrete classification decision, its internal contextual representations begin drifting away from their task-optimal manifolds. To capture this shift at minimal cost, we construct a monitoring pool $\mathcal{X}_{\mathrm{sent}} = \{x_1, \dots, x_K\}$ of $K$ fixed sentinel prompts drawn from Skill~A. These prompts are strictly quarantined from both the rehearsal buffer $\mathcal{D}_A^{\mathrm{replay}}$ and evaluation splits.
+
+\paragraph{Last-Token Representation Extraction.} Sentinel sequences are left-padded and processed in a single forward pass without autoregressive decoding. For any transformer layer $l \in \{0, \dots, L-1\}$, we record the hidden state vector at the final prompt token:
+\begin{equation}
+    h_{t, i}^{(l)} = \phi^{(l)}(x_i; \Theta_t) \in \mathbb{R}^d, \quad \forall i \in \{1, \dots, K\},
+\end{equation}
+where $d$ denotes the model hidden dimension ($d = 896$ for $\mathtt{Qwen2.5\text{-}0.5B}$). We focus on the final prompt token because causal self-attention forces this position to act as an information bottleneck, aggregating historical sequence context immediately prior to classification.
+
+\paragraph{Scalar Cosine Drift.} Rather than tracking Euclidean distance $\|h_{t, i} - h_{0, i}\|_2$, we monitor angular displacement via cosine distance. Modern transformer architectures employ pre-layer or RMS normalization, which constrains activation vectors to roughly spherical shells where directional orientation, rather than Euclidean magnitude, governs downstream linear separability. Activation norms are prone to high-variance fluctuations caused by attention-sink tokens or token length variations, whereas angular orientation directly reflects the semantic feature mix synthesized by the self-attention heads.
+
+Let $h_{0, i}^{(l)}$ denote the baseline representation of sentinel $x_i$ recorded immediately after Skill~A converges. At chunk $t$, we define the pristine scalar cosine drift at layer $l$ as:
+\begin{equation}
+    D_{\mathrm{scalar}}^{(l)}(t) = 1 - \frac{1}{K}\sum_{i=1}^K \frac{\langle h_{t, i}^{(l)}, h_{0, i}^{(l)} \rangle}{\|h_{t, i}^{(l)}\|_2 \|h_{0, i}^{(l)}\|_2}.
+    \label{eq:scalar_pristine}
+\end{equation}
+
+\paragraph{Local vs.\ Pristine Reference Anchors.} While $D_{\mathrm{scalar}}(t)$ reliably detects departure from the initial converged state, it is ill-suited for closed-loop control across extended adaptation streams. Once parameter updates push representations past an initial tripwire, measuring drift solely against the initial anchor $h_0$ leaves the signal permanently elevated above threshold, triggering non-stop rehearsal. Conversely, zeroing the metric requires an adaptive anchor. We define local drift $D_{\mathrm{loc}}(t)$ relative to an adaptive anchor $h_{\mathrm{local}}$:
+\begin{equation}
+    D_{\mathrm{loc}}(t) = 1 - \frac{1}{K}\sum_{i=1}^K \frac{\langle h_{t, i}^{(l)}, h_{\mathrm{local}, i}^{(l)} \rangle}{\|h_{t, i}^{(l)}\|_2 \|h_{\mathrm{local}, i}^{(l)}\|_2},
+    \label{eq:scalar_local}
+\end{equation}
+where $h_{\mathrm{local}}$ is reset to the prevailing representations $h_t$ at the conclusion of every actuated rehearsal window. This isolates the instantaneous rate of representational movement between interventions.
+
+% =============================================================================
+% 3.3 CLOSED-LOOP EVENT-DRIVEN REHEARSAL CONTROLLER
+% =============================================================================
+\subsection{Closed-Loop Event-Driven Rehearsal Controller}
+\label{sec:rehearsal_controller}
+
+Translating raw drift metrics into an operational rehearsal schedule requires balancing responsiveness against stability. Naively firing rehearsal whenever a threshold is breached leads to \emph{chattering}---a pathological state where high-frequency gradient variance causes the controller to cycle rapidly between active replay and idle states, disrupting Skill~B optimization. 
+
+To prevent this, we implement a four-state deterministic hysteresis controller (Figure~\ref{fig:controller_fsm}). The controller maintains an internal state machine governed by refractory cooldown periods and dual actuation tripwires.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[->, >=stealth, node distance=3.5cm, auto, thick,
+    state/.style={rectangle, rounded corners, draw=black, fill=gray!10, text width=2.4cm, minimum height=1.1cm, align=center, font=\small}]
+    
+    \node[state, fill=blue!10] (idle) {\textbf{Idle}\\\scriptsize $100\%$ Skill B};
+    \node[state, fill=orange!15, right=4.2cm of idle] (trig) {\textbf{Triggered}\\\scriptsize Audit Tripwire};
+    \node[state, fill=green!15, right=4.2cm of trig] (rehearse) {\textbf{Rehearsal}\\\scriptsize $W_{\mathrm{replay}}$ Chunks};
+    \node[state, fill=red!10, below of=trig] (cool) {\textbf{Cooldown}\\\scriptsize $C_{\mathrm{cool}}$ Chunks};
+
+    \path (idle) edge node[above] {\scriptsize $D \ge \tau \lor \Delta D \ge \delta$} (trig)
+          (trig) edge node[above] {\scriptsize Fire} (rehearse)
+          (rehearse) edge[bend left] node[right] {\scriptsize Window Expired} (cool)
+          (cool) edge[bend left] node[left] {\scriptsize Cooldown Elapsed} (idle);
+\end{tikzpicture}
+\caption{The four-state event-driven rehearsal controller. Hysteresis prevents trigger chattering by enforcing a mandatory refractory cooldown $C_{\mathrm{cool}}$ following an active rehearsal window $W_{\mathrm{replay}}$.}
+\label{fig:controller_fsm}
+\end{figure}
+
+The controller updates its state at each chunk boundary $t$ according to four operational phases:
+\begin{enumerate}
+    \item \textbf{Idle Monitoring:} The network trains exclusively on Skill~B. At each chunk boundary, the controller queries the sentinel forward probe to extract prevailing drift metrics.
+    \item \textbf{Tripwire Evaluation:} If the controller is neither rehearsing nor in cooldown, it evaluates dual tripwire conditions combining an absolute displacement threshold $\tau$ with a first-order velocity threshold $\delta_{\mathrm{velocity}}$:
+    \begin{equation}
+        \mathrm{Trigger}(t) = \mathbb{I}\Big[\big(D_{\mathrm{loc}}(t) \ge \tau\big) \;\lor\; \big(\Delta D_{\mathrm{loc}}(t) \ge \delta_{\mathrm{velocity}}\big)\Big],
+        \label{eq:dual_trigger}
+    \end{equation}
+    where $\Delta D_{\mathrm{loc}}(t) = \max(0, D_{\mathrm{loc}}(t) - D_{\mathrm{loc}}(t-1))$. The displacement condition flags cumulative feature erosion, whereas the velocity condition flags rapid representational shocks caused by high-loss Skill~B batches before large accuracy drops can occur.
+    \item \textbf{Active Rehearsal Window:} Upon firing, the controller enters an active rehearsal state sustained for exactly $W_{\mathrm{replay}} = 2$ chunks ($40$ optimizer steps). Prompt slots are partitioned equally ($2$ Skill~B prompts interleaved with $2$ Skill~A prompts from $\mathcal{D}_A^{\mathrm{replay}}$). At the end of chunk $W_{\mathrm{replay}}$, $h_{\mathrm{local}}$ is reset to prevailing representations, zeroing local displacement.
+    \item \textbf{Refractory Cooldown:} Immediately following rehearsal, parameter trajectories undergo transient adjustments as the optimizer adapts back to pure Skill~B data. To prevent false-positive re-triggers, the controller enters a mandatory refractory cooldown for $C_{\mathrm{cool}} = 2$ chunks ($40$ optimizer steps). Sensor metrics are recorded, but trigger actuations are suppressed.
+\end{enumerate}
+
+% =============================================================================
+% 3.4 NEURAL MANIFOLD GEOMETRY AND SUBSPACE DIAGNOSTICS
+% =============================================================================
+\subsection{Neural Manifold Geometry and Subspace Diagnostics}
+\label{sec:manifold_geometry}
+
+In the results section we show that scalar cosine drift $D_{\mathrm{loc}}(t)$ provides an early warning during initial adaptation but suffers from two geometric blind spots that degrade its utility over long streams:
+\begin{enumerate}
+    \item \textbf{The False-Alarm Problem (Benign Drift):} Under domain or stylistic shifts, network parameters rotate across directions that do not alter class boundaries. Scalar cosine drift registers this movement as significant displacement, triggering unnecessary rehearsal even when accuracy remains intact.
+    \item \textbf{The Late-Stage Saturation Problem (Silent Forgetting):} Following repeated local reference resets, representations can settle into an altered coordinate system where step-to-step cosine changes remain small ($D_{\mathrm{loc}} < \tau$). Yet, under the surface, class margins continue contracting, leading to catastrophic accuracy collapse that the scalar sensor fails to register.
+\end{enumerate}
+Resolving these limitations requires moving beyond single-vector angular averages toward structured neural manifold geometry.
+
+\paragraph{Task Subspace and Orthogonal Null-Space Decomposition.} Because LoRA updates are constrained to rank $r_{\mathrm{lora}}$, parameter modifications do not perturb the full $d$-dimensional space uniformly; they operate primarily along low-dimensional task subspaces. When Skill~A converges, its representations span an intrinsic low-rank subspace that encodes its decision boundaries. Parameter updates from Skill~B that fall orthogonal to this subspace inhabit a \emph{task-invariant null space}, moving representations without degrading Skill~A performance.
+
+To quantify this, let $H_0 \in \mathbb{R}^{K \times d}$ denote the matrix of sentinel activations at baseline. We center the matrix $\bar{H}_0 = H_0 - \mathbf{1}\mu_0^T$ (where $\mu_0 = \frac{1}{K}\sum_i h_{0, i}$) and compute its Singular Value Decomposition (SVD):
+\begin{equation}
+    \bar{H}_0 = U \Sigma V^T,
+\end{equation}
+where the leading $r$ right singular vectors $V_r \in \mathbb{R}^{d \times r}$ span the principal rank-$r$ task subspace of Skill~A ($r=8$). The orthogonal projection matrix for this subspace is:
+\begin{equation}
+    P_{\mathrm{ref}} = V_r V_r^T \in \mathbb{R}^{d \times d}.
+\end{equation}
+For any subsequent representational shift $\Delta H_t = H_t - H_{\mathrm{ref}}$, we project the displacement onto the task subspace and its orthogonal complement:
+\begin{equation}
+    \Delta H_t^{\parallel} = \Delta H_t P_{\mathrm{ref}}, \qquad \Delta H_t^{\perp} = \Delta H_t (I - P_{\mathrm{ref}}).
+\end{equation}
+This yields two physically decoupled drift metrics and an energy ratio:
+\begin{align}
+    D_{\mathrm{subspace}}(t) &= \frac{1}{K}\sum_{i=1}^K \frac{\|\Delta h_{t, i} P_{\mathrm{ref}}\|_2}{\|h_{\mathrm{ref}, i}\|_2 + \epsilon}, \label{eq:d_subspace} \\
+    D_{\mathrm{nullspace}}(t) &= \frac{1}{K}\sum_{i=1}^K \frac{\|\Delta h_{t, i} (I - P_{\mathrm{ref}})\|_2}{\|h_{\mathrm{ref}, i}\|_2 + \epsilon}, \label{eq:d_nullspace} \\
+    \mathcal{E}_{\mathrm{null}}(t) &= \frac{\sum_{i=1}^K \|\Delta h_{t, i} (I - P_{\mathrm{ref}})\|_2^2}{\sum_{i=1}^K \|\Delta h_{t, i}\|_2^2 + \epsilon}. \label{eq:null_energy}
+\end{align}
+Here, $\mathcal{E}_{\mathrm{null}}(t) \in [0, 1]$ directly isolates benign drift: when $\mathcal{E}_{\mathrm{null}} \approx 1.0$, representation movement is confined to the null space, confirming that scalar drift warnings are false alarms.
+
+\paragraph{Grassmannian Subspace Preservation.} Even within the task subspace, catastrophic forgetting can occur if the orientation of the functional coordinate frame shears under continuous adaptation. We evaluate this alignment on the Grassmannian manifold $\mathbf{Gr}(r, d)$, tracking canonical angles between the pristine basis $V_0$ and the prevailing basis $V_t$ (derived via SVD on centered activations $\bar{H}_t$):
+\begin{equation}
+    \mathcal{S}_{\mathrm{subspace}}(t) = \frac{1}{r} \|V_0^T V_t\|_F^2 = \frac{1}{r} \sum_{j=1}^r \cos^2(\theta_j),
+    \label{eq:grassmann_preservation}
+\end{equation}
+where $\theta_j$ are the principal canonical angles. $\mathcal{S}_{\mathrm{subspace}} = 1.0$ indicates perfect preservation of the task basis, whereas $\mathcal{S}_{\mathrm{subspace}} \rightarrow 0$ signals that the adapter has rotated out of alignment with Skill~A.
+
+\paragraph{Manifold Entanglement Index (MEI).} Subspace preservation alone is not a sufficient condition for task retention. A subspace basis can remain well-aligned globally while class clusters within that subspace disperse and cross decision boundaries. From statistical learning theory and neural collapse principles, the generalization error of a linear classification readout depends directly on two geometric properties: the intra-class variance around class centroids and the separation between distinct class centroids.
+
+To measure this internal structure, we evaluate class manifold geometry across upper decision layers $\mathcal{L}_{\mathrm{dec}} = \{18, 23\}$. We first project activations onto the unit hypersphere:
+\begin{equation}
+    z_{t, i} = \frac{h_{t, i} - \mu_t}{\|h_{t, i} - \mu_t\|_2 + \epsilon}, \quad \text{where} \quad \mu_t = \frac{1}{K}\sum_{i=1}^K h_{t, i}.
+\end{equation}
+Let $S_c$ denote the set of indices belonging to class stratum $c \in \{1, \dots, C_m\}$, with centroid $\mu_c(t) = \frac{1}{|S_c|}\sum_{i \in S_c} z_{t, i}$. We define two opposing geometric forces:
+\begin{align}
+    \text{Intra-Class Dispersion:} \quad R_M(t) &= \frac{1}{C_m} \sum_{c=1}^{C_m} \frac{1}{|S_c|} \sum_{i \in S_c} \|z_{t, i} - \mu_c(t)\|_2, \label{eq:radius} \\
+    \text{Inter-Class Margin:} \quad \Delta_{\mathrm{margin}}(t) &= \frac{1}{C_m} \sum_{c=1}^{C_m} \min_{j \ne c} \|\mu_c(t) - \mu_j(t)\|_2. \label{eq:margin}
+\end{align}
+Under stable retention, class representations form compact clusters ($R_M \ll 1$) that remain well-separated ($\Delta_{\mathrm{margin}} \gg 0$). Destructive interference causes cluster dispersion ($R_M \uparrow$) and centroid contraction ($\Delta_{\mathrm{margin}} \downarrow$). 
+
+We synthesize cluster compactness, nearest-neighbor boundary separation, and global subspace orientation into a unified, scale-free metric: the \emph{Manifold Entanglement Index} ($\mathrm{MEI}$):
+\begin{equation}
+    \mathrm{MEI}_{\mathrm{raw}}(t) = \frac{R_M(t)}{\max\big(\Delta_{\mathrm{margin}}(t), \epsilon\big) \cdot \max\big(\mathcal{S}_{\mathrm{subspace}}(t), \epsilon\big)}.
+    \label{eq:mei_raw}
+\end{equation}
+To make the signal invariant to initial class separations, we monitor its relative progression over time:
+\begin{equation}
+    \mathrm{MEI}_{\mathrm{rel}}(t) = \frac{\mathrm{MEI}_{\mathrm{raw}}(t)}{\mathrm{MEI}_{\mathrm{raw}}(0)}.
+    \label{eq:mei_rel}
+\end{equation}
+$\mathrm{MEI}_{\mathrm{rel}}(t) > 1.0$ quantitatively diagnoses manifold entanglement: clusters are either inflating, compressing into neighboring boundaries, or shearing away from the task subspace.
+
+\paragraph{Closed-Loop Manifold Controller.} In our manifold-calibrated controller, the trigger tripwire of Equation~\ref{eq:dual_trigger} is upgraded to evaluate both linear subspace displacement and non-linear manifold entanglement:
+\begin{equation}
+    \mathrm{Trigger}_{\mathrm{manifold}}(t) = \mathrm{Trig}_{\mathrm{sub}}(t) \;\lor\; \mathrm{Trig}_{\mathrm{MEI}}(t).
+    \label{eq:manifold_trigger}
+\end{equation}
+Here, $\mathrm{Trig}_{\mathrm{sub}}(t)$ monitors subspace displacement and velocity:
+\begin{equation}
+    \mathrm{Trig}{\mathrm{sub}}(t) = \big(D{\mathrm{subspace}}(t) \ge \tau_{\mathrm{sub}}\big) \lor \big(\Delta D_{\mathrm{subspace}}(t) \ge \delta_{\mathrm{sub}}\big)
+\end{equation}
+while $\mathrm{Trig}_{\mathrm{MEI}}(t)$ triggers if relative entanglement exceeds the baseline ceiling or rises sharply from its post-rehearsal floor:
+\begin{equation}
+    \mathrm{Trig}_{\mathrm{MEI}}(t) = \big(\Delta\mathrm{MEI}_{\mathrm{post}}(t) \ge \tau_{\mathrm{hys}}\big) \;\lor\; \big(\mathrm{MEI}_{\mathrm{rel}}(t) \ge \tau_{\mathrm{MEI}}\big),
+\end{equation}
+with $\Delta\mathrm{MEI}_{\mathrm{post}}(t) = \mathrm{MEI}_{\mathrm{rel}}(t) - \mathrm{MEI}_{\mathrm{post\text{-}replay}}$. This dual mechanism catches boundary collapse even when local scalar drift has saturated.
+
+% =============================================================================
+% 3.5 EXPERIMENTAL PROTOCOL AND COMPUTE ACCOUNTING
+% =============================================================================
+\subsection{Experimental Protocol and Compute Accounting}
+\label{sec:compute_accounting}
+
+\paragraph{Architecture and Adapter Configuration.} All experiments are built on $\mathtt{Qwen2.5\text{-}0.5B}$ in FP16 precision. Low-rank adapters are applied across all linear attention and MLP projections ($\mathtt{q\_proj}$, $\mathtt{k\_proj}$, $\mathtt{v\_proj}$, $\mathtt{o\_proj}$, $\mathtt{gate\_proj}$, $\mathtt{up\_proj}$, $\mathtt{down\_proj}$) with rank $r_{\mathrm{lora}}=16$, scaling $\alpha=32$, and dropout $0.05$. This targets $\approx 9.4\text{M}$ trainable parameters out of $P \approx 490\text{M}$ base parameters. Optimization uses AdamW with weight decay $0.01$ and cosine learning rate decay with a 10-step warmup. Initial Skill~A adaptation runs for 500 steps ($\text{lr}_A = 3.0\times 10^{-4}$). Stream adaptation runs across $M=30$ chunks with $S=20$ steps per chunk ($600$ total steps, $\text{lr}_B = 1.2\times 10^{-4}$).
+
+\paragraph{Data Hygiene and Leakage Assertions.} To ensure valid empirical evaluation, datasets are strictly partitioned into disjoint subsets:
+\begin{equation}
+    \mathcal{D}_A^{\mathrm{train}} \cap \mathcal{D}_A^{\mathrm{replay}} = \emptyset, \quad \mathcal{D}_A^{\mathrm{train}} \cap \mathcal{X}_{\mathrm{sent}} = \emptyset, \quad \mathcal{D}_A^{\mathrm{test}} \cap \big(\mathcal{D}_A^{\mathrm{train}} \cup \mathcal{X}_{\mathrm{sent}} \cup \mathcal{D}_A^{\mathrm{replay}}\big) = \emptyset.
+\end{equation}
+These conditions guarantee that the sentinel probe monitors generalization dynamics rather than memorized training instances, and that rehearsal never replays test samples. Splits are verified with deterministic hash assertions prior to execution.
+
+\paragraph{Compute Accounting.} We account for total compute using token-level floating point operations (FLOPs). For a decoder-only transformer with $P$ parameters, processing a single token through forward and backward passes incurs approximately $6P$ FLOPs ($2P$ for forward activation, $4P$ for backward gradient computation). Conversely, non-autoregressive sentinel auditing requires no backward pass and avoids key-value caching overhead, incurring exactly $2P$ FLOPs per token:
+\begin{equation}
+    \mathrm{FLOPs}_{\mathrm{total}} = \underbrace{6P \cdot T_B}_{\text{Base Skill-B Adaptation}} + \underbrace{6P \cdot T_A^{\mathrm{replay}}}_{\text{Rehearsal Gradient Updates}} + \underbrace{2P \cdot T_{\mathrm{sent}}}_{\text{Sentinel Forward Auditing}},
+    \label{eq:flops_accounting}
+\end{equation}
+where $T_B$, $T_A^{\mathrm{replay}}$, and $T_{\mathrm{sent}}$ represent the cumulative token counts processed along each pathway. This formulation accurately penalizes monitoring overhead alongside gradient adaptation, providing a realistic assessment of system efficiency across the Pareto frontier.
+
+
+\section{Experimental Results}
+\label{sec:results}
+
+We structure our empirical evaluation around four core questions that mirror the progression from passive monitoring to closed-loop geometric control:
+\begin{enumerate}
+    \item Section \textbf{\ref{sec:exp_early_warning}:} Does non-autoregressive sentinel representation drift precede functional forgetting with sufficient lead time to serve as an operational trigger?
+    \item Section \textbf{\ref{sec:exp_scalar_paradox}:} Can a lightweight scalar cosine drift controller outperform static and periodic replay baselines, and what failure modes emerge over extended adaptation?
+    \item Section \textbf{\ref{sec:exp_cross_regime}:} What geometric mechanisms distinguish destructive forgetting from benign representation movement across disparate interference regimes?
+    \item Section \textbf{\ref{sec:exp_pareto_dominance}:} Does closed-loop manifold calibration resolve scalar saturation to yield Pareto-improved retention and compute efficiency?
+\end{enumerate}
+
+% =============================================================================
+% 4.1 THE EARLY-WARNING PHENOMENON
+% =============================================================================
+\subsection{The Early-Warning Phenomenon: Prospective Sentinel Probing}
+\label{sec:exp_early_warning}
+
+To evaluate whether internal representation displacement reliably anticipates behavioral degradation, we first profile an unmitigated sequential adaptation run ($\mathtt{Banking77} \rightarrow \mathtt{CLINC150}$) without rehearsal. Figure~\ref{fig:exp4_1_early_warning}(a) plots the synchronous trajectory of held-out Skill~A accuracy ($\mathrm{Acc}_A$) against the canonical scalar drift $D_{\mathrm{scalar}}(t)$ extracted at Layer~18 using $K=32$ sentinels over the initial 80 gradient steps ($\text{lr}_B = 1.2\times 10^{-4}$).
+
+The adaptation dynamics unfold across three distinct phenomenological phases:
+\begin{itemize}
+    \item \textbf{Phase I: Latent Drift (Steps 0--20):} Initial parameter updates on Skill~B induce rapid internal representational displacement, with $D_{\mathrm{scalar}}(t)$ climbing sharply from $0.000$ to $0.016$. Despite this internal movement, held-out accuracy remains resilient, declining only modestly from $83.5\%$ to $75.5\%$. During this window, feature vectors shift across coordinate space but remain within their original decision polyhedra.
+    \item \textbf{Phase II: The Warning Window (Steps 20--30):} At Step 20, representational displacement crosses the pre-calibrated tripwire $\tau = 0.016$. Over the subsequent 10 steps, the drift rate accelerates while functional performance approaches a cliff. At Step 30, $\mathrm{Acc}_A$ breaches the critical threshold of a $15\%$ relative performance loss ($71.0\%$), after which forgetting accelerates rapidly.
+    \item \textbf{Phase III: Catastrophic Collapse (Steps 30--80):} Past Step 30, internal representations shear heavily away from the Skill~A subspace. Cosine drift peaks at $0.065$ near Step 50, while accuracy plummets to a floor of $56.2\%$, ultimately stabilizing near $57.0\%$ at Step 80.
+\end{itemize}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{figures/exp4_1_early_warning.pdf}
+\caption{\textbf{The Early-Warning Phenomenon (\ref{sec:exp_early_warning}).} (a) Trajectory of held-out Skill~A accuracy ($\mathrm{Acc}_A$, red solid) versus canonical Layer-18 cosine drift ($D_{\mathrm{scalar}}(t)$, blue dashed). Cross-entropy degradation partitions adaptation into three distinct phases: Latent (I), Warning Window (II), and Collapse (III). Crossing the calibrated threshold $\tau=0.016$ at Step 20 anticipates functional failure ($15\%$ relative drop at Step 30) by $\Delta t = +10$ steps. (b) Advance lead time horizon $\Delta t(\tau)$ as a function of the operational drift threshold $\tau$, demonstrating a wide operating window.}
+\label{fig:exp4_1_early_warning}
+\end{figure}
+
+\paragraph{Advance Lead Time.} The temporal separation between tripwire activation and functional failure defines an operational rehearsal window of $\Delta t = t_{\mathrm{crit}} - t_{\mathrm{trigger}} = 30 - 20 = \mathbf{+10}$ gradient steps. Figure~\ref{fig:exp4_1_early_warning}(b) sweeps the operational lead horizon $\Delta t(\tau)$ across varying drift thresholds $\tau \in [0.004, 0.065]$. The step function demonstrates wide operational stability: for any threshold calibrated between $0.010$ and $0.016$, sentinel probing provides between $+10$ and $+15$ steps of advance warning. This confirms that internal feature movement serves as a reliable prospective sensor, anticipating task failure before discrete model outputs degrade.
+
+% =============================================================================
+% 4.2 THE SCALAR DRIFT PARADOX
+% =============================================================================
+\subsection{The Scalar Drift Paradox: Blind Spots and Compute Efficiency}
+\label{sec:exp_scalar_paradox}
+
+Having confirmed that scalar cosine drift anticipates early task degradation, we deploy it within our four-state closed-loop controller (\ref{sec:rehearsal_controller}) to govern event-driven rehearsal across a complete stream of $M=30$ chunks ($600$ steps). We benchmark this policy against five baselines under the identical prompt-slot invariant:
+\begin{itemize}
+    \item $\mathtt{no\_replay}$: Unmitigated sequential adaptation ($0\%$ Skill~A rehearsal).
+    \item $\mathtt{uniform\_20}$: Static rehearsal allocating exactly $20\%$ of prompt slots to Skill~A.
+    \item $\mathtt{periodic\_c3}$: Periodic rehearsal firing an identical 2-chunk window every third chunk.
+    \item $\mathtt{sample\_forecasting}$: Predictive candidate-pool loss scoring, evaluating cross-entropy on 64 held-out Skill~A prompts every chunk and triggering when loss increases by $\ge 25\%$.
+    \item $\mathtt{random\_matched}$: A null-control that randomly fires rehearsal windows, strictly matched to the active chunk count and token budget of the sentinel policy.
+\end{itemize}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{figures/exp4_2_pareto_frontier.pdf}
+\caption{\textbf{The Scalar Drift Paradox (\ref{sec:exp_scalar_paradox}).} (a) Total compute breakdown in GFLOPs, partitioned into Base Skill-B adaptation, Replay updates, and Monitoring forward passes. (b) Stability--plasticity frontier: Skill~A retention versus Skill~B acquisition. Scalar sentinel probing achieves competitive retention ($72.1\%$) and high acquisition ($80.2\%$) at low compute, outperforming sample forecasting. (c) The late-stage silent bleed mechanism: after local reference resets, $D_{\mathrm{loc}}(t)$ drops below $\tau=0.016$ during chunks 22--30 (red shaded band), remaining completely silent while Skill~A accuracy erodes from $76.5\%$ to $72.0\%$.}
+\label{fig:exp4_2_pareto}
+\end{figure}
+
+\paragraph{Monitoring Overhead and Compute Allocation.} Figure~\ref{fig:exp4_2_pareto}(a) breaks down cumulative compute across base training, replay updates, and monitoring passes. Unmitigated adaptation consumes $124\text{k}$ GFLOPs. Because sample forecasting must evaluate loss autoregressively across a pool of candidate prompts, its monitoring overhead reaches $38\text{k}$ GFLOPs, bringing total compute to $171\text{k}$ GFLOPs. In contrast, non-autoregressive scalar sentinel probing requires only $14\text{k}$ GFLOPs for forward monitoring passes over the entire 600-step stream, yielding a total compute footprint of $150\text{k}$ GFLOPs.
+
+\paragraph{Stability--Plasticity Trade-Off.} Figure~\ref{fig:exp4_2_pareto}(b) maps the resulting Pareto frontier between Skill~A retention and Skill~B acquisition:
+\begin{itemize}
+    \item Without replay, the adapter achieves high Skill~B acquisition ($81.2\%$) but collapses to $42.5\%$ retention on Skill~A.
+    \item $\mathtt{sample\_forecasting}$ consumes the largest compute budget ($171\text{k}$ GFLOPs) yet achieves poor retention ($64.5\%$). Tracking candidate loss triggers late interventions because loss on isolated samples fluctuates noisily, failing to capture systemic feature degradation until after decision boundaries shift.
+    \item $\mathtt{uniform\_20}$ achieves the highest retention ($78.0\%$) but degrades Skill~B acquisition to $77.8\%$ because continuous rehearsal persistently dilutes incoming gradient updates.
+    \item $\mathtt{sentinel\_probing}$ (scalar) establishes a strong operational operating point: it achieves $72.1\%$ Skill~A retention and $80.2\%$ Skill~B acquisition, substantially outperforming the token-matched control $\mathtt{random\_matched}$ ($68.5\%$ retention, $76.5\%$ acquisition) while matching the retention of periodic scheduling ($\mathtt{periodic\_c3}$, $72.0\%$).
+\end{itemize}
+
+\paragraph{The Late-Stage Silent Bleed.} Despite these gains, tracking scalar drift reveals a fundamental failure mode over extended training streams. Figure~\ref{fig:exp4_2_pareto}(c) tracks the temporal progression of held-out accuracy alongside local scalar drift $D_{\mathrm{loc}}(t)$. The controller fires four early interventions (chunks 3, 6, 11, and 20), successfully arresting accuracy drops. However, at the conclusion of each rehearsal window, $h_{\mathrm{local}}$ is reset to prevailing representations. 
+
+Past chunk 21 (highlighted in red), representations enter an altered coordinate frame where step-to-step cosine displacement flattens. Local drift collapses to $D_{\mathrm{loc}}(t) < 0.003$---well below the operational tripwire $\tau = 0.016$. As a result, the controller remains completely silent throughout chunks 22--30. Yet, held-out accuracy erodes continuously from $76.5\%$ to $72.0\%$. Naive scalar cosine drift is blind to this late-stage erosion: it tracks aggregate directional change but cannot detect intra-subspace coordinate deformation.
+
+% =============================================================================
+% 4.3 CROSS-REGIME GEOMETRY
+% =============================================================================
+\subsection{Cross-Regime Geometry: Diagnosing Benign vs.\ Destructive Drift}
+\label{sec:exp_cross_regime}
+
+The failure of scalar drift in late-stage adaptation exposes a broader conceptual question: \emph{why do simple distance metrics fail to distinguish destructive interference from harmless representation movement?} To isolate this mechanism, we evaluate two contrasting adaptation regimes without rehearsal (Figure~\ref{fig:exp4_3_mechanisms}):
+\begin{itemize}
+    \item \textbf{Regime 1 (Semantic Clash):} $\mathtt{Banking77} \rightarrow \mathtt{CLINC150}$. A 77-class fine-grained intent classifier adapted to an overlapping 150-class intent domain, generating severe representational interference.
+    \item \textbf{Regime 2 (Syntactic/Distributional Shift):} $\mathtt{MNLI} \rightarrow \mathtt{SNLI}$. A 3-class natural language inference model adapted across distributionally shifted premise-hypothesis pairs with inverted syntactic order, where task mechanics remain aligned.
+\end{itemize}
+
+\paragraph{Contrasting Retention Profiles.} As shown in Figures~\ref{fig:exp4_3_mechanisms}(a-1) and (a-2), the two regimes diverge sharply in retention. In Regime 1, unmitigated adaptation drives $\mathrm{Acc}_A$ from $83.5\%$ down to $42.5\%$ as Skill~B is acquired ($81.2\%$). In contrast, Regime 2 retains Skill~A almost completely: accuracy fluctuates mildly from $79.0\%$ to $77.5\%$ while Skill~B climbs to $79.8\%$.
+
+\paragraph{Inter-Class Separability and Margin Collapse.} To understand this divergence geometrically, we examine the pairwise signal-to-noise ratio matrix between class centroids across decision layers:
+\begin{equation}
+    \mathrm{SNR}_{ij}(t) = \frac{\|\mu_i(t) - \mu_j(t)\|_2}{R_i(t) + R_j(t)}.
+\end{equation}
+Figures~\ref{fig:exp4_3_mechanisms}(b-1) and (b-2) plot the retention ratio $\mathrm{SNR}_{ij}(30) / \mathrm{SNR}_{ij}(0)$ at chunk 30. In Regime 1, the ratio contracts heavily along the off-diagonals, with values dropping to $0.70$--$0.85$ across multiple class pairs. Distinct intent clusters expand and collide into shared decision regions, directly driving functional misclassification. In Regime 2, the separability ratio remains stable between $0.98$ and $1.12$, showing that class clusters stay well-separated.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\linewidth]{figures/exp4_3_manifold_mechanisms.pdf}
+\caption{\textbf{Cross-Regime Geometric Diagnosis (\ref{sec:exp_cross_regime}).} Top row: \textbf{Regime 1} (Semantic Clash, $\mathtt{Banking77} \rightarrow \mathtt{CLINC150}$). Bottom row: \textbf{Regime 2} (Syntactic Shift, $\mathtt{MNLI} \rightarrow \mathtt{SNLI}$). (a-1, a-2) Held-out retention ($\mathrm{Acc}_A$) versus acquisition ($\mathrm{Acc}_B$). Regime 1 collapses from $83.5\%$ to $42.5\%$, whereas Regime 2 preserves performance ($79.0\% \rightarrow 77.5\%$). (b-1, b-2) Inter-class separability ratio matrices $\mathrm{SNR}_{ij}(30)/\mathrm{SNR}_{ij}(0)$. Regime 1 undergoes severe pairwise boundary collapse (ratios dropping to $0.70$--$0.85$), whereas Regime 2 preserves class separation ($0.98$--$1.12$). (c-1, c-2) Telemetry of scalar drift ($D_{\mathrm{scalar}}$), subspace drift ($D_{\mathrm{subspace}}$), and relative manifold entanglement ($\mathrm{MEI}_{\mathrm{rel}}$). In Regime 2, scalar drift triggers a false alarm ($D_{\mathrm{scalar}} > 0.016$), but $\mathrm{MEI}_{\mathrm{rel}}$ remains quiet below $\tau_{\mathrm{MEI}}=1.52$, correctly diagnosing benign movement.}
+\label{fig:exp4_3_mechanisms}
+\end{figure*}
+
+
+\paragraph{Subspace Alignment and the False-Alarm Dilemma.} Figures~\ref{fig:exp4_3_mechanisms}(c-1) and (c-2) plot the corresponding metric telemetry:
+\begin{itemize}
+    \item In Regime 1, all metrics register severe disruption: scalar drift breaches $0.09$, subspace drift exceeds $0.12$, and relative manifold entanglement spikes to $\mathrm{MEI}_{\mathrm{rel}} = 1.95$, easily crossing the critical tripwire $\tau_{\mathrm{MEI}} = 1.52$.
+    \item In Regime 2, naive scalar drift suffers a severe \emph{false positive}: $D_{\mathrm{scalar}}(t)$ climbs steadily past $0.020$, breaching the scalar tripwire $\tau = 0.016$ by chunk 2 and remaining elevated. A scalar controller would fire repeated, costly rehearsal windows throughout training.
+    \item In sharp contrast, $\mathrm{MEI}_{\mathrm{rel}}(t)$ remains quiet throughout Regime 2, fluctuating mildly between $1.10$ and $1.25$ and staying comfortably below $\tau_{\mathrm{MEI}} = 1.52$. 
+\end{itemize}
+By measuring intra-class radius relative to inter-class nearest-neighbor margins and Grassmannian subspace alignment ($\mathcal{S}_{\mathrm{subspace}} \approx 0.94$ in Regime 2), $\mathrm{MEI}_{\mathrm{rel}}$ confirms that representational movement in Regime 2 is rigid: coordinate axes rotate harmlessly without degrading decision boundaries.
+
+% =============================================================================
+% 4.4 PARETO DOMINANCE OF CLOSED-LOOP MANIFOLD REHEARSAL
+% =============================================================================
+\subsection{Pareto Advantage of Closed-Loop Manifold-Calibrated Rehearsal}
+\label{sec:exp_pareto_dominance}
+
+Equipped with the geometric diagnostic framework of \ref{sec:manifold_geometry}, we evaluate the unified closed-loop manifold-calibrated controller. The controller combines linear subspace displacement $D_{\mathrm{subspace}}$ (Eq.~\ref{eq:d_subspace}) with the relative Manifold Entanglement Index $\mathrm{MEI}_{\mathrm{rel}}$ (Eq.~\ref{eq:mei_rel}) under frozen calibration thresholds ($\tau_{\mathrm{sub}} = 0.055, \tau_{\mathrm{MEI}} = 1.65, \tau_{\mathrm{hys}} = 0.16$).
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{figures/exp4_4_closed_loop_pareto.pdf}
+\caption{\textbf{Pareto Advantage of Closed-Loop Manifold Rehearsal (\ref{sec:exp_pareto_dominance}).} (a) Stacked compute breakdown: manifold auditing adds only $10\text{k}$ GFLOPs of monitoring overhead, yielding a total footprint of $146\text{k}$ GFLOPs (lower than scalar control by eliminating redundant early triggers). (b) Stability--plasticity frontier: manifold control achieves a $\mathbf{+2.8\,\mathrm{pp}}$ gain in Skill~A retention over scalar probing ($74.8\%$ vs.\ $72.0\%$) at a minor $\mathbf{-0.6\,\mathrm{pp}}$ cost in Skill~B acquisition ($79.6\%$ vs.\ $80.2\%$), outperforming periodic and candidate forecasting methods. (c) Telemetry demonstrating prevention of late-stage bleed: during chunks 15--22, while $D_{\mathrm{subspace}}$ decays, $\mathrm{MEI}_{\mathrm{rel}}$ flags class boundary collapse (crossing $\tau_{\mathrm{MEI}}=1.65$), triggering timely rehearsal (green shaded bands) that preserves accuracy through chunk 30.}
+\label{fig:exp4_4_pareto}
+\end{figure}
+
+\paragraph{Pareto Frontier Analysis.} As shown in the compute breakdown of Figure~\ref{fig:exp4_4_pareto}(a), the manifold probe requires extracting activations over 32 sentinels across four layers, incurring only $10\text{k}$ GFLOPs of monitoring overhead. Total compute drops from $150\text{k}$ GFLOPs (scalar) to $146\text{k}$ GFLOPs because manifold gating eliminates redundant early tripwire activations.
+
+Figure~\ref{fig:exp4_4_pareto}(b) plots the resulting Pareto trade-off. Transitioning from scalar drift to manifold calibration yields an immediate \textbf{+2.8 percentage point gain in Skill~A retention} ($74.8\%$ vs.\ $72.0\%$) while conceding only \textbf{0.6 percentage points in Skill~B acquisition} ($79.6\%$ vs.\ $80.2\%$). The Relative Accuracy Retention ($\mathrm{RAR} = \mathrm{Acc}_A(30)/\mathrm{Acc}_A(0)$) rises from $0.863$ to $0.896$, and stream area-under-the-curve improves from $0.731$ to $0.752$. Manifold control strictly dominates periodic replay ($\mathtt{periodic\_c3}$), sample forecasting, and token-matched random controls. While static uniform rehearsal ($\mathtt{uniform\_20}$) posts higher raw retention ($78.0\%$), it requires an unconstrained token budget ($32.6\text{k}$ vs.\ $17.3\text{k}$ tokens) and depresses Skill~B plasticity below $78\%$.
+
+\paragraph{Arresting the Late-Stage Bleed.} The telemetry in Figure~\ref{fig:exp4_4_pareto}(c) confirms the mechanistic reason for this performance gain. In the second half of the adaptation stream (chunks 15--30), in-subspace displacement $D_{\mathrm{subspace}}$ settles below threshold. However, $\mathrm{MEI}_{\mathrm{rel}}$ continues to monitor class margin compression. At chunks 15 and 20, $\mathrm{MEI}_{\mathrm{rel}}$ spikes past $\tau_{\mathrm{MEI}} = 1.65$, diagnosing that intra-class variance is swelling relative to nearest-neighbor margins. 
+
+These spikes trigger timely two-chunk rehearsal windows (highlighted by green shaded bands in Figure~\ref{fig:exp4_4_pareto}(c)). Interleaving Skill~A prompts during these windows compresses cluster radii, restores inter-class separation, and prevents the gradual accuracy decline seen under scalar monitoring. Held-out accuracy stabilizes firmly at $\sim 75\%$ through chunk 30, confirming that manifold calibration successfully cures the scalar drift paradox.
+
+
+\section{Ablation Studies and Diagnostic Sensitivity}
+\label{sec:ablations}
+
+To validate the individual design choices underpinning geometric sentinel auditing, we conduct three systematic ablation suites:
+\begin{enumerate}
+    \item \textbf{Sensor Allocation (\ref{sec:abl_sensor}):} We isolate the optimal probe depth $l$, sentinel pool budget $K$, and sample-size sensitivity of the Manifold Entanglement Index ($\mathrm{MEI}_{\mathrm{rel}}$).
+    \item \textbf{Actuation Dynamics (\ref{sec:abl_actuation}):} We quantify the impact of the rehearsal mixing ratio $\alpha$, window duration $W_{\mathrm{replay}}$, and refractory cooldown $C_{\mathrm{cool}}$ on stability and plasticity.
+    \item \textbf{Causal Timing and Sensitivity (\ref{sec:abl_causality}):} We perform an interventional delay experiment holding rehearsal data and compute strictly constant to prove that \emph{timely} intervention is causally necessary for memory consolidation, followed by a sweep of the static threshold Pareto frontier.
+\end{enumerate}
+
+% =============================================================================
+% 5.1 SENTINEL SENSOR ARCHITECTURE AND PROBE ALLOCATION
+% =============================================================================
+\subsection{Sentinel Sensor Architecture and Probe Allocation}
+\label{sec:abl_sensor}
+
+\paragraph{Layer-Wise Drift Progression.} Transformer layers do not drift uniformly under sequential adaptation. Figure~\ref{fig:exp5_1_sensor}(a) displays a spatio-temporal heatmap of cosine drift $D^{(l)}(t)$ across all 24 layers of $\mathtt{Qwen2.5\text{-}0.5B}$ over an unmitigated 30-chunk stream using $K=32$ sentinels. 
+\begin{itemize}
+    \item \textbf{Lower Layers ($l \in \{0, \dots, 6\}$):} Activations remain virtually static ($D^{(l)} < 0.05$). Early layers encode lexical and shallow syntactic primitives that are shared across both intent classification distributions, remaining largely invariant to task interference.
+    \item \textbf{Middle Layers ($l \in \{7, \dots, 16\}$):} Drift emerges gradually past chunk 5, scaling moderately to $D^{(l)} \approx 0.12$--$0.15$ as contextual representations absorb domain-specific vocabulary shifts.
+    \item \textbf{Upper Decision Layers ($l \in \{17, \dots, 23\}$):} Drift escalates sharply past chunk 10, peaking at $D^{(l)} > 0.28$ at the pre-head layer $l=23$. Causal self-attention routes task-specific specialization into these late representations to prepare for final vocabulary projection.
+\end{itemize}
+While layer 23 displays the largest absolute drift, its proximity to the linear classification head causes it to register drift nearly synchronously with accuracy collapse. In contrast, intermediate layer $l=18$ provides the optimal anticipatory trade-off, registering sufficient signal amplitude to trigger early warning (\ref{sec:exp_early_warning}) while remaining buffered from immediate output collapse.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\linewidth]{figures/exp5_1_probe_architecture.pdf}
+\caption{\textbf{Sentinel Sensor Architecture and Sensitivity (\ref{sec:abl_sensor}).} (a) Full-depth spatio-temporal heatmap of cosine drift $D^{(l)}(t)$ across all 24 layers ($K=32$). Drift concentrates in the upper decision layers ($l \ge 18$). (b) Empirical variance of the scalar drift estimate as a function of sentinel pool size $K$. Variance drops sharply from $K=4$ ($0.51\times 10^{-3}$) to $K=32$ ($0.38\times 10^{-3}$), plateauing beyond $K=64$ ($0.28\times 10^{-3}$). (c) Stability of relative Manifold Entanglement Index ($\mathrm{MEI}_{\mathrm{rel}}(t)$) across strata sample allocations $N \in \{32, 64, 128\}$. Trajectories exhibit near-identical inflection points throughout adaptation, confirming sample efficiency.}
+\label{fig:exp5_1_sensor}
+\end{figure*}
+
+\paragraph{Sentinel Pool Budget ($K$) and Variance Reduction.} In practical deployments, the forward monitoring budget scales linearly with sentinel pool size $K$. Figure~\ref{fig:exp5_1_sensor}(b) profiles the cross-sentinel variance of the scalar drift metric as $K$ increases across $\{4, 8, 16, 32, 64, 77\}$. 
+Small budgets exhibit substantial sample noise: at $K=8$, cross-sentinel variance peaks at $0.62\times 10^{-3}$, making threshold calibration fragile to outlier prompts. Expanding the pool to $K=32$ yields a steep $38\%$ reduction in variance down to $0.38\times 10^{-3}$. Beyond $K=32$, variance gains exhibit diminishing returns ($0.28\times 10^{-3}$ at $K=64$, and $0.29\times 10^{-3}$ at full class coverage $K=77$). We therefore fix $K=32$ as the canonical sensor configuration, capturing stable population statistics at negligible compute cost ($14\text{k}$ GFLOPs total).
+
+\paragraph{Manifold Sample Size Sensitivity.} Evaluating the Manifold Entanglement Index requires sampling representative instances across class strata to estimate centroids $\mu_c$ and nearest-neighbor margins $\Delta_{\mathrm{margin}}$. In Figure~\ref{fig:exp5_1_sensor}(c), we evaluate the trajectory of $\mathrm{MEI}_{\mathrm{rel}}(t)$ across 8 class strata using $N \in \{32, 64, 128\}$ total sentinel prompts (corresponding to 4, 8, and 16 samples per stratum, respectively). 
+Remarkably, the three trajectories remain tightly coupled across the entire 30-chunk adaptation horizon. All three configurations register identical temporal peaks at chunk 11 ($\mathrm{MEI}_{\mathrm{rel}} \approx 1.85$--$1.92$) and chunk 17 ($\mathrm{MEI}_{\mathrm{rel}} \approx 1.72$--$1.82$), and stabilize within a narrow band of $[1.68, 1.74]$ at chunk 30. This confirms that relative manifold entanglement is structurally robust and can be reliably audited using as few as 4 instances per stratum ($N=32$), preserving a lightweight forward-only footprint.
+
+% =============================================================================
+% 5.2 REHEARSAL ACTUATION DYNAMICS
+% =============================================================================
+\subsection{Rehearsal Actuation Dynamics}
+\label{sec:abl_actuation}
+
+Operating at the canonical sensor configuration ($l=18, K=32$), we examine how the controller's actuation hyperparameters govern the stability--plasticity balance during active rehearsal windows.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\linewidth]{figures/exp5_2_actuation_dynamics.pdf}
+\caption{\textbf{Rehearsal Actuation Dynamics (\ref{sec:abl_actuation}).} (a) Mixing ratio sweep $\alpha \in [0.0, 1.0]$: pure replay ($\alpha=1.0$) catastrophically disrupts Skill~B plasticity ($65.5\%$), whereas balanced interleaving ($\alpha=0.5$) achieves peak retention ($78.2\%$) while preserving acquisition ($78.3\%$). (b) Replay window duration $W_{\mathrm{replay}} \in \{1, 2, 3\}$ chunks: $W=2$ captures $95\%$ of achievable retention at a $33\%$ token discount relative to $W=3$. (c) Refractory cooldown duration $C_{\mathrm{cool}} \in \{0, 1, 2, 3\}$ chunks: $C=2$ balances trigger chattering suppression against excessive memory decay.}
+\label{fig:exp5_2_actuation}
+\end{figure*}
+
+\paragraph{Replay Mixing Ratio ($\alpha$).} When a rehearsal window opens, the training loss can prioritize past memory consolidation versus incoming task optimization. We sweep an interpolation parameter $\alpha \in \{0.0, 0.5, 0.8, 1.0\}$, where the optimization objective during active chunks is parameterized as $\mathcal{L}_{\mathrm{step}} = (1-\alpha)\mathcal{L}_B + \alpha \mathcal{L}_A^{\mathrm{replay}}$. 
+
+As shown in Figure~\ref{fig:exp5_2_actuation}(a):
+\begin{itemize}
+    \item At $\alpha=0.0$ (no replay), Skill~A collapses to $43.5\%$ while Skill~B reaches $80.0\%$.
+    \item At balanced interleaving $\alpha=0.5$, Skill~A retention surges by $+34.7\,\mathrm{pp}$ to $78.2\%$, while Skill~B plasticity remains high at $78.3\%$ (conceding only $1.7\,\mathrm{pp}$).
+    \item Pushing $\alpha$ to $0.8$ maintains retention ($78.1\%$) but further erodes Skill~B acquisition ($77.4\%$).
+    \item At $\alpha=1.0$ (pure Skill~A fine-tuning during replay), Skill~B plasticity catastrophically breaks down, plunging to $65.5\%$ (a $-14.5\,\mathrm{pp}$ drop). 
+\end{itemize}
+Excluding Skill~B data entirely from gradient updates during rehearsal destabilizes the AdamW optimizer's first- and second-moment state estimates, forcing the adapter to violently oscillate between task distributions. Balanced interleaving ($\alpha=0.5$) is essential to sustain joint convergence.
+
+\paragraph{Replay Window Duration ($W_{\mathrm{replay}}$).} Figure~\ref{fig:exp5_2_actuation}(b) compares the final Skill~A retention across rehearsal window lengths $W_{\mathrm{replay}} \in \{1, 2, 3\}$ chunks ($20, 40,$ and $60$ steps, respectively) under a fixed cooldown $C_{\mathrm{cool}}=2$. A single-chunk window ($W=1$) is insufficient to reverse representational drift, achieving only $73.0\%$ retention. Expanding the window to $W=2$ chunks sharply elevates retention to $77.8\%$ ($+4.8\,\mathrm{pp}$). Extending the window further to $W=3$ yields diminishing returns ($78.8\%$, a marginal $+1.0\,\mathrm{pp}$ gain) while inflating replay token consumption by $50\%$. We fix $W_{\mathrm{replay}}=2$ chunks as the cost-effective operating standard.
+
+\paragraph{Refractory Cooldown ($C_{\mathrm{cool}}$).} Figure~\ref{fig:exp5_2_actuation}(c) evaluates the impact of the refractory cooldown period $C_{\mathrm{cool}} \in \{0, 1, 2, 3\}$ chunks. 
+With zero cooldown ($C=0$), the controller exhibits high trigger churn, firing immediately after previous rehearsal windows close; while retention reaches $79.2\%$, token efficiency degrades. Setting $C=1$ achieves $79.8\%$ retention. At $C=2$, retention settles at $77.8\%$ while providing a mandatory buffer that suppresses trigger chattering. However, stretching cooldown to $C=3$ chunks ($60$ steps of suppressed monitoring) causes retention to drop to $76.2\%$, as representations drift too far unmonitored before the controller can re-arm.
+
+% =============================================================================
+% 5.3 CAUSAL TIMING AND TRIGGER SENSITIVITY
+% =============================================================================
+\subsection{Causal Timing and Trigger Sensitivity}
+\label{sec:abl_causality}
+
+To assess whether event-driven rehearsal is genuinely causal, or whether performance gains simply reflect the non-specific benefit of injecting Skill~A tokens at arbitrary intervals into the training stream, we design an interventional experiment that decouples rehearsal \emph{timing} from rehearsal \emph{volume}.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\linewidth]{figures/exp5_3_interventional_causality.pdf}
+\caption{\textbf{Causal Timing and Trigger Sensitivity (\ref{sec:abl_causality}).} (a) Interventional actuation delay sweep $\delta \in \{0, 1, 2, 3\}$ chunks. Replay budget is held strictly fixed (2 chunks, identical data). Delaying actuation post-detection induces monotonic decay in immediate post-replay accuracy ($72.2\% \rightarrow 67.4\%$), proving that timely rehearsal is causal. (b) Static threshold frontier across $\tau \in [0.015, 0.070]$, tracing a clean Pareto trade-off between replay token expenditure and retained accuracy.}
+\label{fig:exp5_3_causality}
+\end{figure*}
+
+\paragraph{Interventional Delay Sweep ($\delta$).} We monitor an unmitigated stream until Layer-18 drift crosses the calibrated tripwire $\tau=0.016$ at chunk $t^*$. We then execute a single, fixed-budget rehearsal intervention of exactly 2 chunks ($40$ steps, identical data seed), but systematically inject an artificial delay of $\delta \in \{0, 1, 2, 3\}$ chunks between detection and actuation. During the delay, the model continues training exclusively on Skill~B.
+
+Figure~\ref{fig:exp5_3_causality}(a) plots the immediate post-replay accuracy on Skill~A as a function of actuation delay $\delta$:
+\begin{itemize}
+    \item When rehearsal fires immediately upon detection ($\delta=0$), Skill~A accuracy recovers to $\mathbf{72.2\%}$.
+    \item Delaying actuation by a single chunk ($\delta=1$) degrades post-replay recovery to $71.4\%$.
+    \item Delaying by two chunks ($\delta=2$) reduces recovery to $70.8\%$.
+    \item Delaying by three chunks ($\delta=3$, equivalent to 60 additional Skill~B steps) severely impairs recovery, with post-replay accuracy dropping to $\mathbf{67.4\%}$ (a net $-4.8\,\mathrm{pp}$ loss).
+\end{itemize}
+Because the replay token budget, data order, batch size, and learning rate are strictly identical across all runs, this monotonic decay isolates the causal value of \emph{timely} intervention. Once representations drift past an inflection point, the adapter's parameter trajectory diverges into a distinct loss basin. At that stage, applying the identical volume of rehearsal data fails to restore pristine feature coordinates, confirming that early detection is causally critical to prevent irreversible memory erosion.
+
+\paragraph{Static Threshold Pareto Frontier.} Finally, we sweep the static scalar threshold within the closed-loop controller, setting $\tau \in \{0.015, 0.025, 0.035, 0.045, 0.060, 0.070\}$. Figure~\ref{fig:exp5_3_causality}(b) illustrates the resulting Pareto frontier between cumulative replay tokens and final Skill~A retention:
+\begin{itemize}
+    \item Permissive thresholds ($\tau \ge 0.060$) fire rarely, consuming only $5.5\text{k}$ to $7.2\text{k}$ replay tokens, but leave Skill~A poorly defended ($69.2\%$--$71.6\%$ retention).
+    \item Intermediate thresholds ($\tau \in [0.035, 0.045]$) expend $12.4\text{k}$ tokens to achieve $76.4\%$--$76.8\%$ retention.
+    \item Stringent thresholds ($\tau = 0.015$) fire frequently, consuming $13.4\text{k}$ tokens to secure $77.8\%$ retention.
+\end{itemize}
+This smooth, monotonic frontier demonstrates that sentinel tripwires provide a continuous, predictable dial for practitioners to balance compute consumption against memory retention in streaming deployments.
+
+
+% =============================================================================
+% 6. DISCUSSION
+% =============================================================================
+\section{Discussion}
+\label{sec:discussion}
+
+Our empirical findings demonstrate that continual low-rank adaptation can be dynamically governed through lightweight, forward-only sentinel auditing. Below, we synthesize the theoretical implications of representation geometry, explain the mechanistic origins of regime-dependent interference, and outline actionable principles for practitioners.
+
+\subsection{When Does Representation Geometry Lie?}
+\label{sec:disc_geometry_limits}
+
+A central insight of this work is that raw representation displacement is not synonymous with functional forgetting. Tracking scalar cosine drift alone yields both false positives (in benign transfer regimes) and false negatives (during late-stage saturation). Understanding these failure modes requires separating three geometric phenomena:
+
+\paragraph{Null-Space Dissipation vs.\ In-Subspace Distortion.} Because low-rank adapters modify parameter matrices along low-dimensional subspaces, a significant fraction of representation displacement occurs orthogonal to the task manifold. In Regime~2 (\ref{sec:exp_cross_regime}), over $85\%$ of representational displacement was absorbed by the orthogonal null space ($\mathcal{E}_{\mathrm{null}} \approx 0.88$). Under such dynamics, the network undergoes large angular drift that registers as high scalar displacement, yet leaves the task-specific decision boundaries unaltered. Projecting representations onto the task subspace ($P_{\mathrm{ref}}$) is therefore necessary to filter out harmless orthogonal drift.
+
+\paragraph{Local Reference Saturation and Coordinate Warping.} When closed-loop controllers periodically reset their local baseline ($h_{\mathrm{local}}$) to suppress non-stop triggering, they expose a geometric vulnerability. As shown in \ref{sec:exp_scalar_paradox}, sequential gradient updates continuously warp the internal coordinate space. Once representations settle into an altered orientation, step-to-step cosine displacement flattens ($D_{\mathrm{loc}} < \tau$). However, this plateau does not indicate stability; rather, intra-class variance continues to expand while inter-class centroids contract. Scalar distance metrics cannot detect this subtle structural erosion because they average over independent prompt vectors without auditing class boundary geometry.
+
+\paragraph{Rigid Rotation vs.\ Manifold Entanglement.} A global rotation of the representation space is fundamentally benign if class clusters move rigidly together. Conversely, non-rigid deformations that expand cluster radii ($R_M$) or compress nearest-neighbor separation ($\Delta_{\mathrm{margin}}$) degrade classification accuracy even if overall angular movement is minimal. By unifying cluster dispersion, margin separation, and Grassmannian subspace alignment, the Relative Manifold Entanglement Index ($\mathrm{MEI}_{\mathrm{rel}}$) provides a scale-invariant metric that registers true topological damage while remaining indifferent to rigid rotations.
+
+\subsection{The Acquisition--Retention Trade-Off as a Geometric Phenomenon}
+\label{sec:disc_tradeoff}
+
+Continual learning is traditionally framed as an optimization dilemma: gradient updates on Skill~B overwrite parameter directions essential to Skill~A. Our results indicate that this stability--plasticity trade-off is fundamentally structured by the alignment between task manifolds:
+\begin{itemize}
+    \item \textbf{Destructive Interference (Semantic Clash):} When tasks share an output format but divide the input space into conflicting fine-grained boundaries (e.g., $\mathtt{Banking77} \rightarrow \mathtt{CLINC150}$), gradient updates on Skill~B directly shear the subspace of Skill~A ($\mathcal{S}_{\mathrm{subspace}} \rightarrow 0.42$). Rehearsal must actively intervene to reconstruct these collapsing margins.
+    \item \textbf{Benign Transfer (Syntactic Shift):} When tasks share underlying structural mechanics but alter linguistic style or surface syntax (e.g., $\mathtt{MNLI} \rightarrow \mathtt{SNLI}$), the task subspace remains preserved ($\mathcal{S}_{\mathrm{subspace}} \approx 0.94$). Here, aggressive periodic replay is actively counterproductive, consuming compute and degrading Skill~B acquisition ($77.8\%$ under $\mathtt{uniform\_20}$) without providing retention benefits.
+\end{itemize}
+Event-driven manifold auditing automatically negotiates this boundary: it intervenes aggressively during semantic clashes while remaining quiescent during benign shifts.
+
+% =============================================================================
+% 7. LIMITATIONS AND FUTURE WORK
+% =============================================================================
+\section{Limitations and Future Work}
+\label{sec:limitations}
+
+While geometric sentinel auditing establishes a Pareto-improved framework for continual adaptation, several methodological and empirical boundaries warrant discussion:
+
+\paragraph{Sentinel Pool Coverage and Long-Tail Forgetting.} Our framework relies on a fixed sentinel pool ($K=32$ prompts across 8 class strata). While our sensitivity analysis confirms that this budget reliably tracks population-level manifold degradation, it cannot guarantee detection of localized forgetting in unmonitored sub-distributions. If a task contains hundreds of nuanced sub-domains, catastrophic forgetting could theoretically occur within unrepresented clusters without triggering the global $\mathrm{MEI}_{\mathrm{rel}}$ tripwire. Future work should investigate active or adversarial sentinel selection techniques that dynamically update the probe pool to monitor high-curvature regions of the decision boundary.
+
+\paragraph{Model Scale and Compute Boundaries.} Our validation is conducted on $\mathtt{Qwen2.5\text{-}0.5B}$ running in FP16 precision on NVIDIA T4 hardware. While smaller architectures are ideal for dense parametric profiling and exhaustive ablation sweeps, representation dynamics may shift at larger scales (e.g., 7B to 70B parameter models). Larger models frequently exhibit higher representational redundancy and broader null spaces, which may lengthen lead times or further decouple cosine drift from behavioral failure. Validating geometric sentinel auditing across multi-billion-parameter models and evaluating multi-seed variance remains an essential next step.
+
+\paragraph{Extension to Open-Ended Generative Domains.} Our experiments focus on classification and natural language inference streams, where class labels allow exact mathematical calculation of intra-class dispersion ($R_M$) and inter-class nearest-neighbor margins ($\Delta_{\mathrm{margin}}$). Extending manifold auditing to open-ended generative tasks (such as mathematical reasoning, code synthesis, or instruction following) presents an open challenge. In generative domains, discrete class centroids do not exist; future extensions must adapt the Manifold Entanglement Index by computing embeddings over semantic clusters, task clusters, or reward model representations.
+
+\paragraph{Long-Horizon Multi-Task Streams ($>2$ Tasks).} We evaluated sequential adaptation in a two-task setup ($A \rightarrow B$). In longer adaptation chains ($A \rightarrow B \rightarrow C \rightarrow \dots$), maintaining separate projection matrices $P_{\mathrm{ref}}$ and sentinel pools for each preceding skill risks encountering a Grassmannian dimensionality bottleneck: as more task subspaces are preserved, the remaining null space shrinks, constraining the model's plasticity for subsequent tasks. Developing recursive or shared subspace compression schemes represents a promising avenue for multi-task scaling.
+
+% =============================================================================
+% 8. CONCLUSION
+% =============================================================================
+\section{Conclusion}
+\label{sec:conclusion}
+
+In this paper, we addressed the compute inefficiency of static and periodic experience replay in continual low-rank adaptation. Rather than relying on computationally heavy backward passes or blind heuristic schedules, we introduced \emph{geometric sentinel auditing}---a framework that uses lightweight, forward-only activation probes to anticipate functional forgetting. Through systematic empirical profiling, we established that non-autoregressive sentinel representations drift significantly faster than held-out accuracy collapses, providing an operational advance warning window before functional failure occurs, and that manifold-entanglement-based drift reliably differentiates destructive margin collapse from benign null-space rotation, eliminating false alarms in scalar sensors.
+
+\bibliographystyle{plainnat}
+\bibliography{references}
+
+\clearpage
+\appendix
+\section*{Appendix}
+\addcontentsline{toc}{section}{Appendix}
+
+% =============================================================================
+% APPENDIX A: THEORETICAL FOUNDATIONS AND NUMERICAL ALGORITHMS
+% =============================================================================
+\section{Theoretical Foundations and Numerical Algorithms}
+\label{app:theoretical_foundations}
+
+This appendix provides the formal theoretical derivations, manifold invariance proofs, and numerical algorithms that underpin geometric sentinel auditing.
+
+% -----------------------------------------------------------------------------
+% A.1 BAYES ERROR BOUND
+% -----------------------------------------------------------------------------
+\subsection{Theoretical Derivation: Bounding Bayes Classification Error via $\mathrm{MEI}$}
+\label{app:bayes_bound}
+
+We formalize the mathematical connection between the Manifold Entanglement Index ($\mathrm{MEI}$) and the probability of catastrophic classification failure. 
+
+Let the penultimate representation $z \in \mathbb{R}^d$ for class $c \in \{1, \dots, C\}$ be distributed according to a class-conditional distribution $\mathcal{P}_c$ with mean centroid $\mu_c = \mathbb{E}[z \mid y=c]$ and covariance $\Sigma_c$. Under the terminal phase of neural network optimization (characterized by \emph{neural collapse}~\citep{papyan2020prevalence}), representations within each class contract into compact, isotropic clusters. We model representations as $\sigma^2$-sub-Gaussian random vectors centered at their empirical centroids:
+\begin{equation}
+    \mathbb{E}\left[\exp\big(\langle v, z - \mu_c \rangle\big)\right] \le \exp\left(\frac{\|v\|_2^2 \sigma_c^2}{2}\right), \quad \forall v \in \mathbb{R}^d,
+\end{equation}
+where the intra-class dispersion radius is bounded by $R_c = \mathbb{E}[\|z - \mu_c\|_2] \le \sigma_c \sqrt{d}$.
+
+Consider a linear or nearest-centroid decision head operating on these representations. A sample $(z, y=c)$ is erroneously assigned to class $j \ne c$ if the projection of $z$ along the inter-centroid difference vector $w_{cj} = \mu_j - \mu_c$ crosses the midpoint hyperplane:
+\begin{equation}
+    \langle z - \mu_c, w_{cj} \rangle \ge \frac{1}{2} \|w_{cj}\|_2^2 = \frac{1}{2} \Delta_{cj}^2,
+\end{equation}
+where $\Delta_{cj} = \|\mu_c - \mu_j\|_2$. Applying the Chernoff-Hoeffding bound for sub-Gaussian random variables yields the pairwise misclassification bound:
+\begin{equation}
+    P(y \to j \mid y = c) \le \exp\left( - \frac{\Delta_{cj}^2}{8 \sigma_c^2} \right) \le \exp\left( - \frac{d \cdot \Delta_{cj}^2}{8 R_c^2} \right).
+    \label{eq:pairwise_bound}
+\end{equation}
+Taking a union bound over all competing classes $j \ne c$ and defining the nearest-neighbor margin $\Delta_{\mathrm{margin}} = \min_{j \ne c} \Delta_{cj}$ and maximum intra-class radius $R_M = \max_c R_c$:
+\begin{equation}
+    P(\mathrm{Error}) \le (C - 1) \exp\left( - \frac{d}{8} \cdot \left(\frac{\Delta_{\mathrm{margin}}}{R_M}\right)^2 \right).
+    \label{eq:global_bayes_bound}
+\end{equation}
+
+\paragraph{Incorporating Subspace Shearing.} When continuous adaptation perturbs the underlying task coordinate frame, the prevailing representations $z_t$ are observed through an oblique projection relative to the pristine linear classifier weights $W_0 \in \mathbb{R}^{C \times d}$. Let $V_0$ and $V_t$ denote the orthonormal bases of the rank-$r$ task subspace at steps $0$ and $t$, respectively. 
+
+By the Jordan-Wielandt CS decomposition~\citep{edelman1998geometry}, the effective projection of the inter-class separation vector onto the pristine classifier readout is attenuated by the principal canonical angles $\theta_1 \le \dots \le \theta_r$:
+\begin{equation}
+    \|P_0 (\mu_c(t) - \mu_j(t))\|_2 \ge \cos(\theta_{\max}) \|\mu_c(t) - \mu_j(t)\|_2 \approx \sqrt{\mathcal{S}_{\mathrm{subspace}}(t)} \cdot \Delta_{\mathrm{margin}}(t),
+\end{equation}
+where $\mathcal{S}_{\mathrm{subspace}}(t) = \frac{1}{r} \sum_{k=1}^r \cos^2(\theta_k)$ is the Grassmannian preservation index. Substituting this attenuated margin into the exponent of Equation~\ref{eq:global_bayes_bound}:
+\begin{equation}
+    P(\mathrm{Error}_t) \le (C - 1) \exp\left( - \frac{d}{8} \cdot \left[\frac{\Delta_{\mathrm{margin}}(t) \cdot \sqrt{\mathcal{S}_{\mathrm{subspace}}(t)}}{R_M(t)}\right]^2 \right).
+\end{equation}
+Recognizing the bracketed term as the reciprocal of the raw Manifold Entanglement Index ($\mathrm{MEI}_{\mathrm{raw}} = \frac{R_M}{\Delta_{\mathrm{margin}} \cdot \mathcal{S}_{\mathrm{subspace}}}$), we arrive directly at:
+\begin{equation}
+    P(\mathrm{Error}_t) \le (C - 1) \exp\left( - \frac{d \cdot \mathcal{S}_{\mathrm{subspace}}(t)}{8 \cdot \big[\mathrm{MEI}_{\mathrm{raw}}(t)\big]^2} \right).
+    \label{eq:mei_error_bound}
+\end{equation}
+Equation~\ref{eq:mei_error_bound} proves that $\mathrm{MEI}(t)$ is monotonically coupled to the upper bound on Bayes error: as intra-class dispersion swells ($R_M \uparrow$), margins compress ($\Delta_{\mathrm{margin}} \downarrow$), or the coordinate frame shears ($\mathcal{S}_{\mathrm{subspace}} \downarrow$), $\mathrm{MEI}(t)$ spikes, directly driving an exponential increase in misclassification probability.
+
+% -----------------------------------------------------------------------------
+% A.2 GRASSMANNIAN GAUGE INVARIANCE
+% -----------------------------------------------------------------------------
+\subsection{Geometric Gauge Invariance on the Grassmannian Manifold $\mathbf{Gr}(r, d)$}
+\label{app:grassmann_invariance}
+
+A critical requirement for any geometric diagnostic is that metric values must depend strictly on the \emph{subspace itself}, rather than the arbitrary choice of basis returned by an empirical SVD solver. We prove that $\mathcal{S}_{\mathrm{subspace}}(t)$ satisfies strict orthogonal gauge invariance.
+
+\begin{proposition}[Gauge Invariance]
+Let $\mathrm{span}(V_0)$ and $\mathrm{span}(V_t)$ be two $r$-dimensional linear subspaces in $\mathbb{R}^d$ with orthonormal bases $V_0, V_t \in \mathbb{R}^{d \times r}$ ($V_0^T V_0 = V_t^T V_t = I_r$). For any arbitrary orthogonal gauge transformations $Q_0, Q_t \in \mathbb{O}(r)$, the Grassmannian preservation index is invariant:
+\begin{equation}
+    \mathcal{S}(V_0 Q_0, V_t Q_t) = \mathcal{S}(V_0, V_t).
+\end{equation}
+\end{proposition}
+
+\begin{proof}
+By definition of the normalized squared Frobenius norm:
+\begin{equation}
+    \mathcal{S}(V_0 Q_0, V_t Q_t) = \frac{1}{r} \|(V_0 Q_0)^T (V_t Q_t)\|_F^2 = \frac{1}{r} \|Q_0^T (V_0^T V_t) Q_t\|_F^2.
+\end{equation}
+Recall that for any matrix $M \in \mathbb{R}^{r \times r}$ and orthogonal matrix $Q \in \mathbb{O}(r)$, the Frobenius norm satisfies unitary invariance: $\|M Q\|_F^2 = \mathrm{Tr}(M Q Q^T M^T) = \mathrm{Tr}(M M^T) = \|M\|_F^2$. Applying this property sequentially to $Q_t$ and $Q_0^T$:
+\begin{equation}
+    \|Q_0^T (V_0^T V_t) Q_t\|_F^2 = \|Q_0^T (V_0^T V_t)\|_F^2 = \|(V_0^T V_t)^T Q_0\|_F^2 = \|(V_0^T V_t)^T\|_F^2 = \|V_0^T V_t\|_F^2.
+\end{equation}
+Dividing by $r$ yields $\mathcal{S}(V_0 Q_0, V_t Q_t) = \frac{1}{r}\|V_0^T V_t\|_F^2 = \mathcal{S}(V_0, V_t)$.
+\end{proof}
+
+This invariance guarantees that $\mathcal{S}_{\mathrm{subspace}}$ defines a valid chordal projection metric on the Grassmannian manifold $\mathbf{Gr}(r, d)$, ensuring reproducible trigger telemetry across hardware architectures, BLAS implementations, and stochastic eigensolvers.
+
+% -----------------------------------------------------------------------------
+% A.3 DUAL GRAM-MATRIX SVD
+% -----------------------------------------------------------------------------
+\subsection{Efficient Dual Gram-Matrix SVD for Asymmetric Sentinel Pools}
+\label{app:gram_svd}
+
+In streaming deployments, the sentinel matrix $H \in \mathbb{R}^{K \times d}$ is highly asymmetric: the sentinel pool budget is compact ($K=32$), whereas the hidden representation dimension is large ($d=896$). Computing an SVD directly via the $d \times d$ sample covariance matrix requires $O(d^3) \approx 7.2 \times 10^8$ operations per probe check, imposing non-trivial latency.
+
+We resolve this by formulating SVD through the dual Gram matrix $G \in \mathbb{R}^{K \times K}$. Let $\bar{H} \in \mathbb{R}^{K \times d}$ denote the centered sentinel activations. We compute the compact inner-product Gram matrix:
+\begin{equation}
+    G = \bar{H} \bar{H}^T \in \mathbb{R}^{K \times K}, \quad \text{incurring exactly } O(K^2 d) \text{ operations}.
+\end{equation}
+Because $K \ll d$, we perform an exact eigendecomposition of $G$:
+\begin{equation}
+    G = U_G \Lambda_G U_G^T,
+\end{equation}
+where $\Lambda_G = \mathrm{diag}(\lambda_1, \dots, \lambda_K)$ contains sorted non-negative eigenvalues ($\lambda_1 \ge \dots \ge \lambda_K$), and $U_G \in \mathbb{R}^{K \times K}$ are the orthogonal eigenvectors. The non-zero singular values of $\bar{H}$ are given by $\sigma_k = \sqrt{\lambda_k}$.
+
+The right-singular vectors $V_r \in \mathbb{R}^{d \times r}$ corresponding to the top $r$ components ($r \le K$) are reconstructed via:
+\begin{equation}
+    V_r = \bar{H}^T U_{G, r} \Sigma_r^{-1},
+    \label{eq:gram_svd_reconstruction}
+\end{equation}
+where $U_{G, r} \in \mathbb{R}^{K \times r}$ contains the leading $r$ eigenvectors and $\Sigma_r = \mathrm{diag}(\sigma_1, \dots, \sigma_r)$. 
+
+\paragraph{Complexity Advantage.} Eigendecomposition of $G$ requires $O(K^3)$ operations. Reconstructing $V_r$ via Equation~\ref{eq:gram_svd_reconstruction} requires $O(K r d)$ operations. The total computational complexity is:
+\begin{equation}
+    \mathcal{C}_{\mathrm{dual}} = \mathcal{O}(K^2 d + K^3 + K r d) \approx 32^2(896) + 32^3 + 32(8)(896) \approx 1.18 \times 10^6 \text{ FLOPs}.
+\end{equation}
+Compared to the standard primal SVD ($7.2 \times 10^8$ FLOPs), the dual Gram formulation achieves a \textbf{$610\times$ theoretical speedup}, reducing subspace projection updates to less than $0.2\,\mathrm{ms}$ on an NVIDIA T4 GPU and ensuring that the post-activation geometric algebra adds negligible overhead on top of the forward activation pass.
+
+% -----------------------------------------------------------------------------
+% A.4 COMPACT HYSTERESIS CONTROLLER ALGORITHM
+% -----------------------------------------------------------------------------
+\subsection{Closed-Loop Hysteresis Actuation Algorithm}
+\label{app:controller_algorithm}
+
+Algorithm~\ref{alg:hysteresis_controller} specifies the four-state hysteresis control logic executed at every adaptation chunk boundary $t$, detailing the exact conditions governing trigger actuation, anchor updates, and cooldown suppression.
+
+\begin{algorithm}[H]
+\caption{Closed-Loop Manifold Hysteresis Controller Step}
+\label{alg:hysteresis_controller}
+\footnotesize
+\begin{algorithmic}[1]
+\Require State $s_t \in \{\mathtt{IDLE}, \mathtt{REHEARSE}, \mathtt{COOL}\}$; counters $(w_t, c_t)$; prevailing states $H_t$ and $\mathrm{MEI}_{\mathrm{rel}}(t)$; anchors $(H_{\mathrm{ref}}, P_{\mathrm{ref}}, \mathrm{MEI}_{\mathrm{post}})$; hyperparameters $W_{\mathrm{rep}}, C_{\mathrm{cool}}, \tau_{\mathrm{sub}}, \delta_{\mathrm{sub}}, \tau_{\mathrm{hys}}, \tau_{\mathrm{MEI}}$.
+\Ensure Next state $s_{t+1}$, counters $(w_{t+1}, c_{t+1})$, updated anchors $(H_{\mathrm{ref}}, P_{\mathrm{ref}}, \mathrm{MEI}_{\mathrm{post}})$, replay flag $\mathbb{I}_{\mathrm{rep}} \in \{0, 1\}$.
+
+\State $\mathbb{I}_{\mathrm{rep}} \leftarrow 0; \quad w_{t+1} \leftarrow w_t; \quad c_{t+1} \leftarrow c_t; \quad s_{t+1} \leftarrow s_t$
+
+\If{$s_t = \mathtt{REHEARSE}$}
+    \State $\mathbb{I}_{\mathrm{rep}} \leftarrow 1; \quad w_{t+1} \leftarrow w_t - 1$ \Comment{Interleave 50\% Skill A prompts}
+    \If{$w_{t+1} = 0$} \Comment{Window elapsed: enter cooldown and reset geometric anchors}
+        \State $s_{t+1} \leftarrow \mathtt{COOL}; \quad c_{t+1} \leftarrow C_{\mathrm{cool}}; \quad \mathrm{MEI}_{\mathrm{post}} \leftarrow \mathrm{MEI}_{\mathrm{rel}}(t); \quad H_{\mathrm{ref}} \leftarrow H_t$
+        \State $P_{\mathrm{ref}} \leftarrow V_{r, t} V_{r, t}^T$ \quad via Dual Gram SVD on $\bar{H}_t$ (\S\ref{app:gram_svd})
+    \EndIf
+
+\ElsIf{$s_t = \mathtt{COOL}$}
+    \State $c_{t+1} \leftarrow c_t - 1; \quad \mathrm{MEI}_{\mathrm{post}} \leftarrow \min\big(\mathrm{MEI}_{\mathrm{post}}, \mathrm{MEI}_{\mathrm{rel}}(t)\big)$ \Comment{Track relaxation floor}
+    \If{$c_{t+1} = 0$} $s_{t+1} \leftarrow \mathtt{IDLE}$ \Comment{Refractory period elapsed: re-arm sensor}
+    \EndIf
+
+\ElsIf{$s_t = \mathtt{IDLE}$}
+    \State $\Delta H_t \leftarrow H_t - H_{\mathrm{ref}}; \quad D_{\mathrm{sub}} \leftarrow \frac{1}{K}\sum_{i=1}^K \frac{\|(\Delta H_t P_{\mathrm{ref}})_{i,:}\|_2}{\|(H_{\mathrm{ref}})_{i,:}\|_2 + \epsilon}; \quad \Delta D_{\mathrm{sub}} \leftarrow \max(0, D_{\mathrm{sub}} - D_{\mathrm{sub}}^{\mathrm{prev}})$
+    \State $\Delta\mathrm{MEI} \leftarrow \mathrm{MEI}_{\mathrm{rel}}(t) - \mathrm{MEI}_{\mathrm{post}}$
+    \State $\mathrm{Trig}_{\mathrm{sub}} \leftarrow (D_{\mathrm{sub}} \ge \tau_{\mathrm{sub}}) \lor (\Delta D_{\mathrm{sub}} \ge \delta_{\mathrm{sub}})$
+    \State $\mathrm{Trig}_{\mathrm{MEI}} \leftarrow (\Delta\mathrm{MEI} \ge \tau_{\mathrm{hys}}) \lor \big(\mathrm{MEI}_{\mathrm{rel}}(t) \ge \tau_{\mathrm{MEI}} \land \Delta\mathrm{MEI} > 0.03\big)$
+    \If{$\mathrm{Trig}_{\mathrm{sub}} \lor \mathrm{Trig}_{\mathrm{MEI}}$} \Comment{Tripwire breached: initialize rehearsal window}
+        \State $s_{t+1} \leftarrow \mathtt{REHEARSE}; \quad w_{t+1} \leftarrow W_{\mathrm{rep}}; \quad \mathbb{I}_{\mathrm{rep}} \leftarrow 1$
+    \EndIf
+\EndIf
+
+\State \Return $s_{t+1}, w_{t+1}, c_{t+1}, H_{\mathrm{ref}}, P_{\mathrm{ref}}, \mathrm{MEI}_{\mathrm{post}}, \mathbb{I}_{\mathrm{rep}}$
+\end{algorithmic}
+\end{algorithm}
+
+% =============================================================================
+% APPENDIX B: IMPLEMENTATION DETAILS AND PROTOCOL
+% =============================================================================
+\section{Implementation Details and Experimental Protocol}
+\label{app:implementation_details}
+
+\subsection{Base Architecture and Adapter Configuration}
+All experiments employ $\mathtt{Qwen/Qwen2.5\text{-}0.5B}$ in FP16 precision. The architecture comprises 24 transformer layers, a hidden dimension of $d=896$, an intermediate MLP dimension of $4{,}864$, 14 attention heads, and 2 key-value heads under Grouped-Query Attention (GQA). Trainable low-rank adapters (LoRA) are injected across all seven linear projection matrices in every layer:
+\begin{itemize}
+    \item Self-Attention: $\mathtt{q\_proj}, \mathtt{k\_proj}, \mathtt{v\_proj}, \mathtt{o\_proj}$
+    \item MLP Blocks: $\mathtt{gate\_proj}, \mathtt{up\_proj}, \mathtt{down\_proj}$
+\end{itemize}
+Adapter hyperparameters are held constant across all experiments: rank $r_{\mathrm{lora}} = 16$, scaling factor $\alpha_{\mathrm{lora}} = 32$ (yielding a constant scaling coefficient $\alpha/r = 2.0$), and LoRA dropout $p_{\mathrm{drop}} = 0.05$. Out of $494.03\text{M}$ total base parameters, the adapter introduces $9.44\text{M}$ trainable parameters ($1.91\%$ parameter footprint).
+
+\subsection{Task Formatting and Prompt Templates}
+All datasets are formatted as autoregressive sequence-to-sequence completion tasks. Inputs are left-padded with the tokenizer's $\mathtt{eos\_token}$ ($\mathtt{<|endoftext|>}$) to ensure that the final token of every prompt aligns at the rightmost sequence position immediately preceding the target completion label.
+\begin{itemize}
+    \item \textbf{Intent Classification ($\mathtt{Banking77}$ and $\mathtt{CLINC150}$):}
+    \begin{center}
+    \begin{minipage}{0.92\linewidth}
+    \ttfamily\small
+    Prompt: Inquiry: \{text\}\textbackslash nCategory:\textbackslash x20 \\
+    Completion: \{label\_name\}
+    \end{minipage}
+    \end{center}
+    Target completions replace underscores with whitespace (e.g., $\mathtt{card\_arrival} \rightarrow \mathtt{card\ arrival}$). Maximum sequence length is constrained to 96 tokens.
+    \item \textbf{Natural Language Inference ($\mathtt{MNLI}$ and $\mathtt{SNLI}$):}
+    \begin{center}
+    \begin{minipage}{0.92\linewidth}
+    \ttfamily\small
+    Skill A (MNLI): Premise: \{premise\}\textbackslash nHypothesis: \{hypothesis\}\textbackslash nRelation:\textbackslash x20 \\
+    Completion: \{entailment | neutral | contradiction\} \\[4pt]
+    Skill B (SNLI): Claim: \{hypothesis\}\textbackslash nEvidence: \{premise\}\textbackslash nLabel:\textbackslash x20 \\
+    Completion: \{entailment | neutral | contradiction\}
+    \end{minipage}
+    \end{center}
+    Maximum sequence length is constrained to 160 tokens.
+\end{itemize}
+
+\subsection{Data Hygiene and Split Quarantines}
+To ensure zero data leakage, datasets are pre-partitioned using fixed deterministic random seeds ($\mathtt{seed=42}$). Table~\ref{tab:split_sizes} details split allocations. For $\mathtt{Banking77}$, the 77 intent classes are sorted, and exactly one instance per class is extracted to construct the 77-element candidate pool ($\mathtt{sentinel\_77}$). Eight classes with at least 16 available remaining training instances are selected for the manifold strata pool. Rehearsal instances ($500$ prompts) and stream training instances ($3{,}000$ prompts) are partitioned from the remaining data. Strict set-intersection assertions verify zero overlap between training, rehearsal, sentinel, and evaluation prompt sets.
+
+\begin{table}[h]
+\centering
+\small
+\caption{\textbf{Dataset Split Allocations and Sample Allocations.}}
+\label{tab:split_sizes}
+\resizebox{\textwidth}{!}{%
+    \begin{tabular}{lccccc}
+    \toprule
+    \textbf{Task / Split} & \textbf{Train ($\mathcal{D}_{\mathrm{train}}$)} & \textbf{Rehearsal ($\mathcal{D}_{\mathrm{replay}}$)} & \textbf{Sentinels ($\mathcal{X}_{\mathrm{sent}}$)} & \textbf{Evaluation ($\mathcal{D}_{\mathrm{test}}$)} & \textbf{Classes} \\
+    \midrule
+    $\mathtt{Banking77}$ (Skill~A) & $3{,}000$ & $500$ & $32$ (Canonical) / $128$ (Pool) & $500$ & $77$ \\
+    $\mathtt{CLINC150}$ (Skill~B) & $3{,}000$ & $0$ & $0$ & $500$ & $150$ \\
+    $\mathtt{MNLI}$ (Regime~2, A) & $3{,}000$ & $0$ & $24$ ($8 \times 3$ classes) & $500$ & $3$ \\
+    $\mathtt{SNLI}$ (Regime~2, B) & $3{,}000$ & $0$ & $0$ & $500$ & $3$ \\
+    \bottomrule
+    \end{tabular}
+}
+\end{table}
+
+\subsection{Training Protocol and Optimization Hyperparameters}
+Optimization is conducted using PyTorch 2.4 and HuggingFace PEFT on an NVIDIA T4 GPU (16GB VRAM). All training runs execute with strict deterministic settings.
+\begin{itemize}
+    \item \textbf{Skill~A Convergence:} LoRA adapters are trained for 500 steps using AdamW ($\beta_1=0.9, \beta_2=0.999$, weight decay $0.01$). Learning rate is initialized to $3.0\times 10^{-4}$ with a 20-step linear warmup followed by cosine annealing. Batch size is $B=4$. Converged adapter weights are saved as base checkpoints.
+    \item \textbf{Continuous Adaptation Stream:} Skill~B training proceeds across $M=30$ chunks, each containing $S=20$ optimization steps ($600$ total steps). Learning rate is set to $1.2\times 10^{-4}$ with a 10-step warmup and cosine decay over 600 steps. 
+    \item \textbf{Slot-Budgeted Step Execution:} In every step, exactly $B_{\mathrm{total}} = 4$ prompts are packed into a single mini-batch. In pure Skill~B steps, all 4 slots contain Skill~B data. During active rehearsal windows, the mini-batch is collated with 2 Skill~B prompts and 2 Skill~A rehearsal prompts.
+\end{itemize}
+
+% =============================================================================
+% APPENDIX C: EXTENDED RESULTS AND DIAGNOSTICS
+% =============================================================================
+\section{Extended Results and Diagnostics}
+\label{app:extended_results}
+
+\subsection{Silence and False-Negative Diagnostics}
+To rigorously quantify the late-stage saturation failure of scalar drift (\ref{sec:exp_scalar_paradox}), we compute diagnostic sensitivity metrics over the first half (chunks 1--15) versus the second half (chunks 16--30) of the adaptation stream. We define an \emph{accuracy drop event} as any chunk boundary where Skill~A retention declines by $\ge 1.0\,\mathrm{pp}$ ($\Delta\mathrm{Acc}_A \le -0.01$). 
+
+Table~\ref{tab:silence_diagnostics} reports the predictive lag-1 cross-correlation, the Area Under the ROC Curve (AUROC) for predicting drop events from metric levels and velocities, and the False Negative Rate ($\mathrm{FNR} = P(\mathrm{Signal} < \tau \mid \mathrm{Drop Event})$).
+
+\begin{table}[h]
+\centering
+\small
+\caption{\textbf{Silence Diagnostics: Early Stream (Chunks 1--15) vs.\ Late Stream (Chunks 16--30).}}
+\label{tab:silence_diagnostics}
+
+\resizebox{\textwidth}{!}{%
+    \begin{tabular}{lcccc}
+    \toprule
+    \textbf{Metric / Window} & \textbf{Predictive Corr. (Lag 1)} & \textbf{AUROC (Level)} & \textbf{AUROC (Velocity)} & \textbf{False Negative Rate (\%)} \\
+    \midrule
+    \multicolumn{5}{l}{\emph{Scalar Drift ($D_{\mathrm{loc}}(t)$ vs.\ $\tau_{\mathrm{scalar}} = 0.016$):}} \\
+    Early Stream (Chunks 1--15) & $+0.482$ & $0.786$ & $0.714$ & $\mathbf{12.5\%}$ \\
+    Late Stream (Chunks 16--30) & $-0.114$ & $0.521$ & $0.485$ & $\mathbf{87.5\%}$ \\
+    \midrule
+    \multicolumn{5}{l}{\emph{Manifold Entanglement ($\mathrm{MEI}_{\mathrm{rel}}(t)$ vs.\ $\tau_{\mathrm{MEI}} = 1.65$):}} \\
+    Early Stream (Chunks 1--15) & $+0.512$ & $0.812$ & $0.742$ & $\mathbf{14.2\%}$ \\
+    Late Stream (Chunks 16--30) & $\mathbf{+0.428}$ & $\mathbf{0.833}$ & $\mathbf{0.788}$ & $\mathbf{16.7\%}$ \\
+    \bottomrule
+    \end{tabular}
+}
+\end{table}
+
+The diagnostic confirms the scalar failure mode: in the late stream, the False Negative Rate for scalar drift surges to $87.5\%$, and its AUROC collapses to random chance ($0.521$). In contrast, $\mathrm{MEI}_{\mathrm{rel}}$ maintains high discriminative power throughout adaptation ($\mathrm{AUROC} = 0.833, \mathrm{FNR} = 16.7\%$).
+
+\subsection{Complete Stream Trajectories Across Benchmarked Policies}
+Table~\ref{tab:full_trajectory_metrics} details held-out Skill~A retention, Skill~B acquisition, and cumulative compute at 5-chunk intervals across all six evaluated policies on $\mathtt{Banking77} \rightarrow \mathtt{CLINC150}$.
+
+\begin{table*}[t]
+\centering
+\scriptsize
+\caption{\textbf{Full Adaptation Stream Telemetry Across Policies ($\mathtt{Banking77} \rightarrow \mathtt{CLINC150}$).} Values report held-out accuracy on Skill~A ($\mathrm{Acc}_A$, \%) / Skill~B ($\mathrm{Acc}_B$, \%).}
+\label{tab:full_trajectory_metrics}
+\setlength{\tabcolsep}{3.5pt}
+\resizebox{\textwidth}{!}{%
+    \begin{tabular}{lccccccc}
+    \toprule
+    \textbf{Policy} & \textbf{Chunk 0 (Init)} & \textbf{Chunk 5} & \textbf{Chunk 10} & \textbf{Chunk 15} & \textbf{Chunk 20} & \textbf{Chunk 25} & \textbf{Chunk 30 (Final)} \\
+    \midrule
+    $\mathtt{no\_replay}$ & $83.5$ / $3.8$ & $54.2$ / $46.8$ & $50.4$ / $65.2$ & $41.8$ / $73.4$ & $43.8$ / $78.2$ & $43.2$ / $80.6$ & $42.5$ / $\mathbf{81.2}$ \\
+    $\mathtt{uniform\_20}$ & $83.5$ / $3.8$ & $76.8$ / $41.2$ & $77.2$ / $61.4$ & $77.8$ / $68.8$ & $78.4$ / $74.2$ & $78.1$ / $76.8$ & $\mathbf{78.0}$ / $77.8$ \\
+    $\mathtt{periodic\_c3}$ & $83.5$ / $3.8$ & $71.2$ / $44.6$ & $70.8$ / $63.8$ & $68.4$ / $71.2$ & $72.4$ / $76.8$ & $71.8$ / $78.9$ & $72.0$ / $80.0$ \\
+    $\mathtt{sample\_forecasting}$ & $83.5$ / $3.8$ & $68.2$ / $45.8$ & $66.4$ / $64.8$ & $64.2$ / $72.6$ & $66.8$ / $77.4$ & $65.1$ / $80.2$ & $64.5$ / $\mathbf{81.2}$ \\
+    $\mathtt{random\_matched}$ & $83.5$ / $3.8$ & $65.4$ / $43.2$ & $67.1$ / $62.1$ & $66.8$ / $69.8$ & $67.8$ / $73.4$ & $68.2$ / $75.8$ & $68.5$ / $76.5$ \\
+    \midrule
+    $\mathtt{sentinel\_probing}$ (Scalar) & $83.5$ / $3.8$ & $70.2$ / $45.2$ & $67.8$ / $64.4$ & $66.8$ / $72.8$ & $76.5$ / $77.6$ & $73.4$ / $79.8$ & $72.1$ / $80.2$ \\
+    $\mathtt{sentinel\_probing\_manifold}$ & $83.5$ / $3.8$ & $71.4$ / $44.8$ & $75.2$ / $63.6$ & $70.8$ / $72.2$ & $74.8$ / $77.1$ & $75.1$ / $79.1$ & $\mathbf{74.8}$ / $79.6$ \\
+    \bottomrule
+    \end{tabular}
+}
+\end{table*}
+
+% =============================================================================
+% APPENDIX D: COMPUTE ACCOUNTING METHODOLOGY
+% =============================================================================
+\section{Compute Accounting Methodology}
+\label{app:compute_accounting}
+
+To ensure fair benchmarking across disparate continual learning algorithms, we account for floating point operations (FLOPs) using rigorous theoretical parameter-token derivations.
+
+\subsection{Standard Decoder-Only Transformer FLOP Formulations}
+Let $P$ denote the active parameter count of a transformer architecture ($P \approx 490\text{M}$ for $\mathtt{Qwen2.5\text{-}0.5B}$ excluding embedding tables). Under standard floating-point accounting~\citep{kaplan2020scaling}:
+\begin{itemize}
+    \item \textbf{Forward Activation Pass ($2P$ FLOPs/Token):} Passing a single token through self-attention projections and MLP feed-forward layers requires one multiply-accumulate operation (MAC) per parameter, equivalent to $2P$ floating point operations.
+    \item \textbf{Backward Gradient Pass ($4P$ FLOPs/Token):} Backpropagating gradients through the network requires approximately $2P$ FLOPs to compute activation gradients $\frac{\partial \mathcal{L}}{\partial h}$ and an additional $2P$ FLOPs to compute parameter weight gradients $\frac{\partial \mathcal{L}}{\partial W}$, totaling $4P$ operations per token.
+    \item \textbf{Full Training Step ($6P$ FLOPs/Token):} A complete optimization step over a token sequence of length $T$ incurs $2P \cdot T + 4P \cdot T = 6P \cdot T$ FLOPs.
+\end{itemize}
+
+\subsection{Analytical Breakdown by Operational Pathway}
+We partition cumulative adaptation compute across three distinct pathways:
+\begin{equation}
+    \mathrm{FLOPs}_{\mathrm{total}} = \mathrm{FLOPs}_{\mathrm{base}} + \mathrm{FLOPs}_{\mathrm{replay}} + \mathrm{FLOPs}_{\mathrm{monitoring}}.
+\end{equation}
+
+\paragraph{1. Base Skill-B Adaptation Compute ($\mathrm{FLOPs}_{\mathrm{base}}$):}
+During each step, the model processes $B_B$ Skill~B prompts, each collated to length $T_B$. Let $T_{\mathrm{base}} = \sum_{\mathrm{steps}} \sum_{i=1}^{B_B} \mathrm{len}(x_{B, i})$ denote the cumulative number of Skill~B tokens updated via gradient descent:
+\begin{equation}
+    \mathrm{FLOPs}_{\mathrm{base}} = 6P \cdot T_{\mathrm{base}}.
+\end{equation}
+Under the prompt-slot invariant (\ref{sec:task_formulation}), $B_B = 4$ during unmitigated training and $B_B = 2$ during active rehearsal windows.
+
+\paragraph{2. Rehearsal Gradient Compute ($\mathrm{FLOPs}_{\mathrm{replay}}$):}
+When rehearsal is active, $B_A$ Skill~A prompts are interleaved into the training mini-batch. Let $T_{\mathrm{replay}} = \sum_{\mathrm{actuated}} \sum_{j=1}^{B_A} \mathrm{len}(x_{A, j})$ denote the cumulative rehearsal tokens:
+\begin{equation}
+    \mathrm{FLOPs}_{\mathrm{replay}} = 6P \cdot T_{\mathrm{replay}}.
+\end{equation}
+
+\paragraph{3. Forward Monitoring Compute ($\mathrm{FLOPs}_{\mathrm{monitoring}}$):}
+Monitoring compute depends fundamentally on whether the policy employs non-autoregressive activation auditing or autoregressive candidate-loss scoring:
+\begin{itemize}
+    \item \textbf{Sentinel Probing (Scalar and Manifold):} Sentinel auditing evaluates a fixed batch of $K=32$ prompts left-padded to sequence length $T_{\mathrm{sent}} \le 96$. The model performs a single forward pass without backpropagation and without autoregressive decoding:
+    \begin{equation}
+        \mathrm{FLOPs}_{\mathrm{sent}} = 2P \cdot \sum_{i=1}^K \mathrm{len}(x_{\mathrm{sent}, i}).
+    \end{equation}
+    Across 30 monitoring evaluations, sentinel probing incurs only $\approx 10\text{k}$--$14\text{k}$ GFLOPs ($<9\%$ of base training compute).
+    \item \textbf{Candidate Loss Forecasting ($\mathtt{sample\_forecasting}$):} In candidate forecasting, the model must evaluate cross-entropy loss across 64 held-out evaluation samples. Because loss must be evaluated over both the prompt and completion tokens, sequence length expands to $T_{\mathrm{cand}} \approx 120$ tokens:
+    \begin{equation}
+        \mathrm{FLOPs}_{\mathrm{forecast}} = 2P \cdot \sum_{j=1}^{64} \big(\mathrm{len}(x_{\mathrm{prompt}, j}) + \mathrm{len}(x_{\mathrm{completion}, j})\big).
+    \end{equation}
+    This consumes $38\text{k}$ GFLOPs of monitoring overhead over the stream ($25.7\%$ of total compute), demonstrating the efficiency advantage of forward-only sentinel auditing.
+\end{itemize}
+
+
+\end{document}
