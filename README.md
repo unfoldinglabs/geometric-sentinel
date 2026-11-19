@@ -178,7 +178,7 @@ If you find this codebase or paper useful in your research, please cite:
 
 ```bibtex
 @article{berrada2026geometric,
-  title     = {Geometric Sentinel Auditing for Timely Rehearsal in Adapter-Based Continual Learning},
+  title     = {Geometric Sentinel Auditing: Timely Rehearsal in Adapter-Based Continual Learning},
   author    = {Berrada, Nassim},
   year      = {2026}
 }
